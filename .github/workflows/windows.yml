@@ -26,7 +26,8 @@ jobs:
           if-no-files-found: error
           retention-days: 5
   release:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release: v')
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release: v')
     needs: test
     runs-on: ubuntu-latest
     permissions:
