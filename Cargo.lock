@@ -2263,6 +2263,7 @@ dependencies = [
  "url",
  "webbrowser",
  "windows 0.58.0",
+ "zeroize",
 ]
 
 [[package]]

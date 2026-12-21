@@ -3,6 +3,8 @@ mod audio;
 mod catalog;
 mod library;
 mod remote;
+mod soloist;
+mod sound;
 mod spotify;
 mod ui;
 mod updates;
