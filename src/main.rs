@@ -20,7 +20,28 @@ enum View {
     List(usize),
     Remote,
 }
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum Catalog {
+    #[default]
+    Spotify,
+    Local,
+    Audius,
+    Apple,
+}
+#[derive(Default)]
+struct Search {
+    source: Catalog,
+    session: Option<spotify::Session>,
+    id: String,
+    settings: bool,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    submitted: String,
+    more: bool,
+    offset: usize,
+}
 enum Reply {
+    Login(spotify::Session),
+    Spotify(spotify::Session, Result<spotify::Page, String>, usize),
     Search(Vec<Track>, String),
     Resolved(Track),
 }
@@ -43,6 +64,7 @@ struct Player {
     msg: String,
     error: String,
     query: String,
+    finder: Search,
     only_playable: bool,
     failed: Vec<(Source, String)>,
     results: Vec<Track>,
@@ -89,6 +111,14 @@ impl Player {
             msg: String::new(),
             error,
             query: String::new(),
+            finder: Search {
+                session: if cfg!(test) {
+                    None
+                } else {
+                    spotify::Session::restore()
+                },
+                ..Default::default()
+            },
             only_playable: false,
             failed: vec![],
             results: vec![],
@@ -145,44 +175,71 @@ impl Player {
             c.request_repaint();
         });
     }
+    fn choose(&mut self, source: Catalog) {
+        if self.busy {
+            return;
+        }
+        self.finder.source = source;
+        self.results.clear();
+        self.finder.more = false;
+        self.finder.submitted.clear();
+        self.only_playable = false;
+        self.msg.clear()
+    }
+    fn login(&mut self, ctx: &egui::Context) {
+        let id = self.finder.id.trim().to_string();
+        if !spotify::valid_id(&id) {
+            self.msg = "Проверьте Client ID. Нужно 32 символа.".into();
+            return;
+        }
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.finder.cancel = Some(cancel.clone());
+        self.load(ctx, move || spotify::login(id, cancel).map(Reply::Login))
+    }
     fn search(&mut self, ctx: &egui::Context) {
         let q = self.query.trim().to_string();
-
         if self.busy || q.is_empty() {
             return;
         }
         self.results.clear();
-        for t in self
-            .db
-            .collection
-            .items
-            .iter()
-            .chain(self.db.lists.iter().flat_map(|l| l.items.iter()))
-        {
-            if t.matches(&q) && !self.results.iter().any(|r| r.src == t.src) {
-                self.results.push(t.clone())
-            }
-        }
-        self.load(ctx, move || {
-            let (first, second) = std::thread::scope(|scope| {
-                let a = scope.spawn(|| catalog::search(&q, true));
-                let b = catalog::search(&q, false);
-                (b, a.join().unwrap_or_else(|_| Err("Сбой поиска".into())))
-            });
-            let mut found = library::Playlist::default();
-            let mut errors = vec![];
-            for (name, data) in [("Audius", first), ("iTunes", second)] {
-                match data {
-                    Ok(v) => {
-                        for t in v {
-                            found.add(t)
-                        }
+        self.finder.more = false;
+        self.msg.clear();
+        self.finder.submitted = q.clone();
+        match self.finder.source {
+            Catalog::Spotify => self.spotify_page(ctx, 0),
+            Catalog::Local => {
+                for t in self
+                    .db
+                    .collection
+                    .items
+                    .iter()
+                    .chain(self.db.lists.iter().flat_map(|l| l.items.iter()))
+                {
+                    if t.matches(&q) && !self.results.iter().any(|r| r.src == t.src) {
+                        self.results.push(t.clone())
                     }
-                    Err(e) => errors.push(format!("{name} · {e}")),
+                }
+                if self.results.is_empty() {
+                    self.msg = "В медиатеке совпадений нет.".into()
                 }
             }
-            Ok(Reply::Search(found.items, errors.join("   ")))
-        });
+            source => self.load(ctx, move || {
+                catalog::search(&q, source == Catalog::Apple)
+                    .map(|v| Reply::Search(v, String::new()))
+            }),
+        }
+    }
+    fn spotify_page(&mut self, ctx: &egui::Context, offset: usize) {
+        let q = self.finder.submitted.clone();
+        if let Some(mut session) = self.finder.session.clone() {
+            self.load(ctx, move || {
+                let result = session.search(&q, offset);
+                Ok(Reply::Spotify(session, result, offset))
+            })
+        } else {
+            self.web_search(ctx, 0);
+            self.msg = "Для результатов в самом плеере подключите Spotify.".into()
+        }
     }
     fn add_file(&mut self, path: PathBuf) {
         if path.is_file() {
@@ -357,7 +414,50 @@ impl Player {
         self.remote.poll();
         if let Ok(r) = self.rx.try_recv() {
             self.busy = false;
+            let cancelled = self
+                .finder
+                .cancel
+                .take()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
             match r {
+                _ if cancelled => self.msg = "Вход отменён.".to_owned(),
+                Ok(Reply::Login(session)) => {
+                    let saved = session.remember();
+                    self.finder.session = Some(session);
+                    self.finder.settings = false;
+                    self.finder.id.clear();
+                    self.choose(Catalog::Spotify);
+                    self.msg = if saved {
+                        "Spotify подключён.".into()
+                    } else {
+                        "Spotify подключён до закрытия окна.".into()
+                    };
+                    if !self.query.trim().is_empty() {
+                        self.search(ctx)
+                    }
+                }
+                Ok(Reply::Spotify(session, result, offset)) => {
+                    self.finder.session = Some(session);
+                    match result {
+                        Ok(page) => {
+                            let saved = self.finder.session.as_ref().is_some_and(|s| s.remember());
+                            self.finder.more = page.more;
+                            self.finder.offset = offset;
+                            for t in page.items {
+                                if !self.results.iter().any(|r| r.src == t.src) {
+                                    self.results.push(t)
+                                }
+                            }
+                            if self.results.is_empty() {
+                                self.msg =
+                                    "Spotify не нашёл совпадений. Попробуйте другой запрос.".into()
+                            } else if !saved {
+                                self.msg = "Не удалось сохранить вход в Windows.".into()
+                            }
+                        }
+                        Err(e) => self.msg = e,
+                    }
+                }
                 Err(e) => self.msg = e,
                 Ok(Reply::Resolved(t)) => {
                     self.db.collection.add(t);
@@ -371,7 +471,7 @@ impl Player {
                             self.results.push(t)
                         }
                     }
-                    self.results.sort_by_key(|t| !t.playable());
+
                     if self.results.is_empty() && self.msg.is_empty() {
                         self.msg = "Ничего не найдено. Попробуйте другое название.".into()
                     }
@@ -402,6 +502,7 @@ impl Player {
     fn show(&mut self, ctx: &egui::Context) {
         self.poll(ctx);
         if !ctx.wants_keyboard_input()
+            && !self.finder.settings
             && !self.show_new
             && !self.show_link
             && ctx.input(|i| i.key_pressed(egui::Key::Space))

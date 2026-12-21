@@ -203,30 +203,147 @@ impl Player {
                 }
             });
     }
+    pub(super) fn web_search(&self, ctx: &egui::Context, n: usize) {
+        let q = self.query.trim();
+        if !q.is_empty() {
+            ctx.open_url(egui::OpenUrl::new_tab(lookup(LOOKUP[n].1, q)))
+        }
+    }
+    fn search_box(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let linked = self.finder.session.is_some();
+        let spotify = self.finder.source == Catalog::Spotify;
+        ui.horizontal(|ui| {
+            let r = ui.add_sized(
+                [ui.available_width() - 145., 38.],
+                TextEdit::singleline(&mut self.query)
+                    .char_limit(200)
+                    .hint_text("Исполнитель или название трека")
+                    .margin(Margin::same(9)),
+            );
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let label = if spotify && !linked {
+                "В Spotify ↗"
+            } else {
+                "Найти"
+            };
+            if ui
+                .add_enabled(!self.busy && !self.query.trim().is_empty(), primary(label))
+                .clicked()
+                || enter
+            {
+                self.search(ctx)
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!self.busy, |ui| {
+                if ui.selectable_label(spotify, "Spotify").clicked() && !spotify {
+                    self.choose(Catalog::Spotify)
+                }
+                for i in [1, 2] {
+                    if ui
+                        .add_enabled(
+                            !self.query.trim().is_empty(),
+                            Button::new(format!("{} ↗", LOOKUP[i].0)),
+                        )
+                        .on_hover_text("Искать тот же запрос на сайте сервиса")
+                        .clicked()
+                    {
+                        self.web_search(ctx, i)
+                    }
+                }
+                ui.menu_button("Ещё", |ui| {
+                    for (src, label) in [
+                        (Catalog::Local, "Моя медиатека"),
+                        (Catalog::Audius, "Audius · слушать"),
+                        (Catalog::Apple, "iTunes · каталог"),
+                    ] {
+                        if ui
+                            .selectable_label(src == self.finder.source, label)
+                            .clicked()
+                        {
+                            self.choose(src);
+                            ui.close_menu();
+                            self.search(ctx)
+                        }
+                    }
+                    ui.separator();
+                    hint(ui, "Искать в браузере");
+                    for (i, (name, _)) in LOOKUP.iter().enumerate().skip(3) {
+                        if ui
+                            .add_enabled(!self.query.trim().is_empty(), Button::new(*name))
+                            .clicked()
+                        {
+                            self.web_search(ctx, i);
+                            ui.close_menu()
+                        }
+                    }
+                });
+            });
+            if ui
+                .button(if linked {
+                    "Аккаунт"
+                } else {
+                    "Подключить Spotify"
+                })
+                .clicked()
+            {
+                self.finder.settings = true
+            }
+        });
+        ui.horizontal_wrapped(|ui|{
+        if self.busy{ui.spinner();}
+        hint(ui,match self.finder.source{
+            Catalog::Spotify if linked=>"Каталог Spotify   ·   Нажмите ↗, чтобы открыть трек в Spotify.",
+            Catalog::Spotify=>"Поиск по умолчанию — Spotify. Для результатов в этом окне подключите аккаунт.",
+            Catalog::Apple=>"Каталог iTunes   ·   Украина",
+            Catalog::Audius=>"Audius   ·   Открытые треки для воспроизведения здесь",
+            Catalog::Local=>"Моя медиатека   ·   Поиск на этом ПК"
+        });
+        if self.finder.source==Catalog::Local{ui.checkbox(&mut self.only_playable,"Только доступные");}
+        if spotify&&linked&&self.finder.more && !self.busy && self.query.trim()==self.finder.submitted&&ui.button("Ещё 10").clicked(){self.spotify_page(ctx,self.finder.offset+10)}
+    });
+    }
+    fn spotify_dialog(&mut self, ctx: &egui::Context) {
+        if !self.finder.settings {
+            return;
+        }
+        egui::Window::new("Spotify  /  Поиск").collapsible(false).resizable(false).show(ctx,|ui|{
+      ui.set_width(455.);
+      if let Some(session)=&self.finder.session{
+         ui.label("Аккаунт подключён к каталогу Spotify.");
+         hint(ui,&format!("Client ID   {}…",&session.id[..6]));
+         hint(ui,"Результаты открываются в Spotify. При отключении вход будет удалён на этом компьютере.");
+         if ui.add_enabled(!self.busy,Button::new("Отключить")).clicked(){
+            if spotify::Session::disconnect(){self.finder.session=None;self.choose(Catalog::Spotify);self.msg="Spotify отключён.".into()}
+            else{self.msg="Не удалось удалить данные входа Windows.".into()}
+         }
+      }else{
+         ui.label("1. Создайте приложение Web API в Spotify Dashboard.");
+         ui.hyperlink_to("Открыть Spotify Dashboard ↗","https://developer.spotify.com/dashboard");
+         ui.label("2. Добавьте этот Redirect URI и сохраните настройки.");
+         ui.horizontal(|ui|{ui.monospace(spotify::REDIRECT);if ui.button("Копировать").clicked(){ctx.copy_text(spotify::REDIRECT.into())}});
+         ui.label("3. Введите публичный Client ID приложения.");
+         ui.add(TextEdit::singleline(&mut self.finder.id).hint_text("Client ID").desired_width(435.).char_limit(64));
+         hint(ui,"Не вводите Client Secret или пароль. Разрешение на поиск выдаётся на сайте Spotify. Данные входа сохраняются в диспетчере учётных данных Windows.");
+         if let Some(flag)=&self.finder.cancel{
+             ui.horizontal(|ui|{
+               ui.spinner();ui.label("Ожидаю входа в браузере");
+               if ui.button("Отменить").clicked(){flag.store(true,std::sync::atomic::Ordering::Relaxed)}
+             });
+         }else if ui.add_enabled(!self.busy,primary("Войти через Spotify")).clicked(){self.login(ctx)}
+      }
+      if !self.msg.is_empty(){hint(ui,&self.msg)}
+      if ui.button("Закрыть").clicked(){self.finder.settings=false}
+    });
+    }
+
     pub(super) fn content(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().frame(panel(BASE,21)).show(ctx,|ui|{
     if self.view==View::Remote{self.sessions(ui,ctx);return}
     let title=match self.view{View::Search=>"Поиск музыки",View::Collection=>"Медиатека",View::List(n)=>&self.db.lists[n].name,View::Queue=>"Следующие треки",_=>""};
     header(ui,title);ui.add_space(5.);
     if self.view==View::Search{
-        ui.horizontal(|ui|{
-            let r=ui.add_sized([ui.available_width()-95.,38.],TextEdit::singleline(&mut self.query).hint_text("Исполнитель или название трека").margin(Margin::same(9)));
-            let enter=r.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter));
-            if ui.add_enabled(!self.busy,primary("Найти")).clicked()||enter{self.search(ctx)}
-        });
-        hint(ui,"Поиск в медиатеке, Audius и каталоге iTunes (Украина). Серые записи открываются у источника.");
-        ui.horizontal(|ui|{
-          ui.checkbox(&mut self.only_playable,"Только доступные");
-          ui.menu_button("Найти на сайте",|ui|{
-             for &(name,base) in LOOKUP{
-               if ui.button(name).clicked(){
-                  let link=lookup(base,self.query.trim());
-                  ctx.open_url(egui::OpenUrl::new_tab(link));ui.close_menu();
-               }
-             }
-          });
-          if self.busy{ui.spinner();hint(ui,"Загрузка…")}
-        });
+        self.search_box(ui,ctx);
     }else{
         ui.horizontal(|ui|{
            if self.view!=View::Queue{
@@ -249,17 +366,18 @@ impl Player {
     if visible.is_empty()&&!self.busy{
        ui.add_space(22.);
        ui.vertical_centered(|ui|{
-        if self.view==View::Search && self.results.is_empty(){
+        if self.view==View::Search && self.results.is_empty() && self.finder.submitted.is_empty(){
           ui.label(T::new("Что послушаем?").size(21.));ui.add_space(4.);
-          hint(ui,"Попробуйте запрос или перетащите аудиофайлы в окно.");
+          hint(ui,"Выберите пример для поиска или перетащите свою музыку в окно.");
           ui.add_space(8.);
-          ui.horizontal_centered(|ui|{
+          ui.horizontal(|ui|{
             ui.add_space((ui.available_width()*0.5-165.).max(0.));
             for s in ["lofi","Linkin Park In the End","Daft Punk"]{
              if ui.button(s).clicked(){self.query=s.into();self.search(ctx)}
             }
           });
-        }else if !self.items().is_empty(){hint(ui,"Нет совпадений. Измените фильтр.")}
+        }else if self.view==View::Search&&self.results.is_empty(){hint(ui,&self.msg)}
+        else if !self.items().is_empty(){hint(ui,"Нет совпадений. Измените фильтр.")}
         else{hint(ui,match self.view{View::Collection=>"Перетащите музыку сюда или добавьте ссылку.",View::Queue=>"Нажмите «В очередь» рядом с нужным треком.",_=>"Добавляйте треки через меню «+» в любой строке."})}
        });return
     }
@@ -290,7 +408,7 @@ impl Player {
                    if ui.button("Сохранить в медиатеку").clicked(){action=Some((Action::Library,i));ui.close_menu()}
                    if ui.button("Новый плейлист").clicked(){new=Some(t.clone());ui.close_menu()}
                    for (n,l) in self.db.lists.iter().enumerate(){if ui.button(format!("В «{}»",l.name)).clicked(){action=Some((Action::Add(n),i));ui.close_menu()}}
-                   if !active&&ui.button("Найти другие версии").clicked(){action=Some((Action::Find,i));ui.close_menu()}
+                   if !active&&self.finder.source!=Catalog::Spotify&&ui.button("Найти другие версии").clicked(){action=Some((Action::Find,i));ui.close_menu()}
                    if matches!(self.view,View::List(_)|View::Queue){
                      for (name,a) in [("Выше",Action::Up),("Ниже",Action::Down)]{if ui.button(name).clicked(){action=Some((a,i));ui.close_menu()}}
                    }
@@ -379,6 +497,7 @@ impl Player {
         }
     }
     pub(super) fn dialogs(&mut self, ctx: &egui::Context) {
+        self.spotify_dialog(ctx);
         if self.show_link {
             egui::Window::new("Добавить ссылку").collapsible(false).resizable(false).show(ctx,|ui|{
        ui.set_width(435.);hint(ui,"Публичный HTTPS-адрес аудиофайла, трека Audius или страницы сервиса. Ссылка хранится на этом ПК в открытом виде. Не добавляйте ключи и приватные ссылки.");
@@ -460,10 +579,10 @@ impl Player {
 // Browser shortcuts only. Never fetch catalogs through an undocumented API.
 const LOOKUP: &[(&str, &str)] = &[
     ("Spotify", "https://open.spotify.com/search/"),
-    ("Apple Music", "https://music.apple.com/ua/search?term="),
-    ("YouTube Music", "https://music.youtube.com/search?q="),
-    ("Amazon Music", "https://music.amazon.com/search/"),
     ("SoundCloud", "https://soundcloud.com/search/sounds?q="),
+    ("YouTube Music", "https://music.youtube.com/search?q="),
+    ("Apple Music", "https://music.apple.com/ua/search?term="),
+    ("Amazon Music", "https://music.amazon.com/search/"),
     ("Deezer", "https://www.deezer.com/search/"),
     ("TIDAL", "https://listen.tidal.com/search?q="),
     ("Tencent · QQ Music", "https://y.qq.com/n/ryqq/search?w="),
