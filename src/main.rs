@@ -3,6 +3,7 @@ mod audio;
 mod catalog;
 mod library;
 mod remote;
+mod spotify;
 mod ui;
 
 use audio::Playback;
