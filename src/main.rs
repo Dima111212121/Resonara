@@ -5,6 +5,7 @@ mod library;
 mod remote;
 mod spotify;
 mod ui;
+mod updates;
 
 use audio::Playback;
 use eframe::egui::{self, Color32 as C};
@@ -65,6 +66,7 @@ struct Player {
     error: String,
     query: String,
     finder: Search,
+    updater: updates::Manager,
     only_playable: bool,
     failed: Vec<(Source, String)>,
     results: Vec<Track>,
@@ -111,6 +113,7 @@ impl Player {
             msg: String::new(),
             error,
             query: String::new(),
+            updater: updates::Manager::default(),
             finder: Search {
                 id: spotify::configured_id(),
                 session: if cfg!(test) {
@@ -503,6 +506,7 @@ impl Player {
     fn show(&mut self, ctx: &egui::Context) {
         self.poll(ctx);
         if !ctx.wants_keyboard_input()
+            && !self.updater.open
             && !self.finder.settings
             && !self.show_new
             && !self.show_link
@@ -522,7 +526,15 @@ impl Player {
         self.bottom(ctx);
         self.sidebar(ctx);
         self.content(ctx);
-        self.dialogs(ctx)
+        self.dialogs(ctx);
+        self.updater.display(
+            ctx,
+            !self.busy
+                && self.path.is_some()
+                && self.error.is_empty()
+                && !self.show_link
+                && !self.show_new,
+        );
     }
 }
 impl eframe::App for Player {
@@ -552,7 +564,29 @@ fn style(ctx: &egui::Context) {
         }
     });
 }
+fn notify(message: &str) {
+    #[cfg(windows)]
+    rfd::MessageDialog::new()
+        .set_title("Resonara")
+        .set_description(message)
+        .show();
+    #[cfg(not(windows))]
+    eprintln!("{message}");
+}
 fn main() -> eframe::Result<()> {
+    if updates::applying() {
+        if let Err(e) = updates::apply() {
+            notify(&e)
+        }
+        return Ok(());
+    }
+    let _guard = match updates::instance() {
+        Ok(file) => file,
+        Err(e) => {
+            notify(&e);
+            return Ok(());
+        }
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1090., 690.])

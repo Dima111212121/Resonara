@@ -74,6 +74,9 @@ impl Player {
                         }
                     }
                 }
+                if nav(ui, &self.updater.label(), self.updater.open) {
+                    self.updater.open = true;
+                }
                 ui.add_space(6.);
                 ui.horizontal(|ui| {
                     #[cfg(windows)]
@@ -615,6 +618,7 @@ mod tests {
     #[test]
     fn keep_versions_and_skip_unavailable() {
         let mut p = Player::new(None);
+        assert_eq!(p.finder.source, Catalog::Spotify);
         p.view = View::List(p.db.create("Mixed").unwrap());
         for s in [
             "open.spotify.com",
@@ -638,6 +642,7 @@ mod tests {
         let c = egui::Context::default();
         style(&c);
         let mut p = Player::new(None);
+        assert_eq!(p.finder.source, Catalog::Spotify);
         let a = Track::link("https://open.spotify.com/track/test", "In the End").unwrap();
         let b = Track::file("Длинное название.flac".into());
         p.db.create("Ночь").unwrap();
