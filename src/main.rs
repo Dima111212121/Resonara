@@ -3,6 +3,7 @@ mod audio;
 mod catalog;
 mod covers;
 mod discovery;
+mod install;
 mod library;
 mod remote;
 mod soloist;
