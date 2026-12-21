@@ -19,7 +19,7 @@
 | NetEase Cloud Music | [Официальный веб-клиент](https://music.163.com/). | Не удалось подтвердить общедоступный механизм полного воспроизведения с записью в историю из стороннего Rust-клиента. |
 | Яндекс Музыка | [Итоги года](https://www.yandex.ru/support/music/ru/collection/result_of_year) формирует сам сервис. | Не удалось подтвердить интерфейс для зачёта прослушиваний из стороннего Rust-клиента. Доступность зависит от региона. |
 
-Это план интеграций. В текущей сборке присутствуют ссылки на поиск на десяти сайтах и управление доступными системными сеансами Windows. Отдельно реализован поиск метаданных в [iTunes](https://developer.apple.com/library/archive/documentation/AudioVideo/Conceptual/iTuneSearchAPI/index.html). [Audius](https://docs.audius.co/api/) — дополнительный источник для проверки прямого воспроизведения.
+В альфе 2 основной каталог Spotify доступен через Web API после входа. Для SoundCloud и YouTube Music предусмотрены отдельные кнопки поиска на сайте. Также присутствуют ссылки на поиск на десяти сайтах и управление доступными системными сеансами Windows. Отдельно реализован поиск метаданных в [iTunes](https://developer.apple.com/library/archive/documentation/AudioVideo/Conceptual/iTuneSearchAPI/index.html). [Audius](https://docs.audius.co/api/) — дополнительный источник для проверки прямого воспроизведения.
 
 ## Как оценивали популярность
 
