@@ -1,0 +1,16 @@
+name: Windows
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.90.0 --profile minimal --component rustfmt,clippy
+      - run: cargo +1.90.0 fmt --check
+      - run: cargo +1.90.0 clippy --locked --all-targets -- -D warnings
+      - run: cargo +1.90.0 test --locked
+      - run: cargo +1.90.0 build --locked --release
