@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod audio;
 mod catalog;
+mod controls;
 mod covers;
 mod discovery;
 mod install;
@@ -325,7 +326,8 @@ impl Player {
             return;
         }
         self.sound.now = None;
-        self.sound.poll_at = None;
+        self.sound.cancel_wait();
+        self.sound.preview = None;
         self.playing = None;
         if let Some(old) = self.db.paused_at.replace(t.clone()) {
             if old.src != t.src {
@@ -374,6 +376,14 @@ impl Player {
         }
     }
     fn toggle(&mut self, ctx: &egui::Context) {
+        if self.sound.pairing.is_some() {
+            self.sound.cancel_wait();
+            return;
+        }
+        if let Some(h) = self.sound.preview.clone() {
+            self.spotify_cmd(Cmd::Play(h));
+            return;
+        }
         if let Some(n) = &self.sound.now {
             self.spotify_cmd(if n.running { Cmd::Pause } else { Cmd::Resume });
             return;
@@ -491,8 +501,7 @@ impl Player {
                     self.sound.status.clear();
                     self.choose(Catalog::Spotify);
                     if self.sound.preview.is_some() && !self.sound.local {
-                        self.sound.dialog = true;
-                        self.sound.add(Cmd::Devices)
+                        self.sound.status = "Нажмите ▶ для запуска выбранной записи.".into();
                     }
                     self.msg = if saved {
                         "Spotify подключён.".into()
@@ -607,11 +616,11 @@ impl Player {
             self.save()
         }
         self.bottom(ctx);
+        self.audio_dialog(ctx);
         self.sidebar(ctx);
         self.content(ctx);
         self.dialogs(ctx);
-        self.audio_dialog(ctx);
-        if !self.sound.pending.is_empty() && !self.busy {
+        if !self.sound.pending.is_empty() && self.sound.pairing.is_none() && !self.busy {
             ctx.request_repaint()
         }
         self.updater.display(

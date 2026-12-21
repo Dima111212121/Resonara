@@ -7,6 +7,7 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use serde::Deserialize;
+pub const NO_DEVICE: &str = "Spotify потерял подключение. Выберите компьютер в разделе «Звук».";
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -271,7 +272,15 @@ impl Session {
                    self.retry=Some(Instant::now()+Duration::from_secs(seconds.into()));
                    return Err(format!("Лимит Spotify. Повторите через {seconds} с."))
                 }
-                Err(ureq::Error::Status(404,_))=>return Err("Нет устройства. Откройте «Звук», выберите подключённое устройство или настройте Soloist.".into()),
+                Err(ureq::Error::Status(404,r))=>{
+                    let error:serde_json::Value=serde_json::from_reader(r.into_reader().take(16384)).unwrap_or_default();
+                    return Err(match error["error"]["reason"].as_str(){
+                        Some("NO_ACTIVE_DEVICE"|"DEVICE_NOT_FOUND")=>NO_DEVICE,
+                        Some("NOT_PLAYABLE"|"NON_PREMIUM"|"RESTRICTION_VIOLATED")=>"Spotify не разрешил воспроизведение этой записи.",
+                        _ if url.path().starts_with("/v1/me/player") && error["error"]["message"].as_str().is_some_and(|m|m.to_lowercase().contains("device")) => NO_DEVICE,
+                        _=>"Spotify не нашёл запись или выход. Обновите список в разделе «Звук».",
+                    }.into());
+                }
                 Err(ureq::Error::Status(403,_))=>return Err("Spotify отклонил запрос. Проверьте Premium, доступность трека, устройство и права входа.".into()),
                 Ok(r) if r.status()==204 || (method!="GET" && matches!(r.status(),200..=202))=>return Ok(None),
                 other=>return parse(other).map(Some)

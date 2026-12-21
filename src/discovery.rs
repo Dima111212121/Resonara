@@ -2,7 +2,7 @@
 use super::ui::{clipped, hint, panel, primary, ACC, DIM, GREY, RAISED, SIDE};
 use super::*;
 use egui::{vec2, Align, Button, Layout, RichText as Text, ScrollArea, TextEdit, Ui};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 fn clock(ms: u64) -> String {
     format!("{}:{:02}", ms / 60000, (ms / 1000) % 60)
 }
@@ -34,7 +34,8 @@ impl Player {
             return;
         }
         self.spotify_cmd(Cmd::Play(hits.remove(0)));
-        if !self.sound.dialog {
+        if matches!(self.sound.pending.front(), Some(Cmd::Play(_))) || self.sound.resume_after_pair
+        {
             let n = hits.len();
             for h in hits.into_iter().take(49) {
                 self.sound.add(Cmd::Queue(h))
@@ -52,30 +53,47 @@ impl Player {
                 return;
             }
             self.sound.preview = Some(h.clone());
+            if self.sound.pairing.is_some() {
+                self.sound.pending.retain(|c| matches!(c, Cmd::Probe));
+                self.sound.resume_after_pair = true;
+                return;
+            }
         }
         if self.sound.local {
             if !self.sound.path.is_file() {
-                self.sound.dialog = true;
-                self.sound.status = "Укажите официальный soloist.exe.".into();
+                self.sound.status = "Откройте «Звук» и подключите Soloist для этого ПК.".into();
                 return;
             }
         } else if !self.finder.session.as_ref().is_some_and(|s| s.controls) {
-            self.sound.dialog = true;
-            self.sound.status = "Разрешите управление Spotify или подключите Soloist.".into();
+            self.sound.status =
+                "В разделе «Звук» разрешите управление Spotify или подключите Soloist.".into();
             return;
         }
         self.sound.add(cmd);
     }
-    fn start_engine(&mut self, ctx: &egui::Context) {
+    pub(super) fn start_engine(&mut self, ctx: &egui::Context) {
         let e = self.sound.engine.clone();
         let path = self.sound.path.clone();
+        let install = !path.is_file();
         let key = Zeroizing::new(std::mem::take(&mut self.sound.key));
-        self.sound.status = "Запуск Soloist…".into();
+        self.sound.cancel_wait();
+        self.sound.status = if install {
+            "Загружаю Soloist с сервера Spotify…"
+        } else {
+            "Проверяю вход в Soloist…"
+        }
+        .into();
         self.load(ctx, move || {
-            let result = e
-                .lock()
-                .map_err(|_| "Перезапустите плеер".to_string())
-                .and_then(|mut e| e.launch(&path, key));
+            let result = (if install {
+                crate::install::download()
+            } else {
+                Ok(path)
+            })
+            .and_then(|path| {
+                e.lock()
+                    .map_err(|_| "Перезапустите плеер".to_string())?
+                    .launch(&path, key)
+            });
             Ok(Reply::Transport(Box::new(sound::Report {
                 session: None,
                 cmd: None,
@@ -87,7 +105,19 @@ impl Player {
         if self.busy {
             return;
         }
-        if let Some(cmd) = self.sound.pending.pop_front() {
+        if self.sound.pairing.is_some() {
+            if let Some(at) = self.sound.poll_at {
+                if at <= Instant::now() {
+                    self.sound.poll_at = None;
+                    self.sound.pending.push_front(Cmd::Probe);
+                } else {
+                    ctx.request_repaint_after(at.saturating_duration_since(Instant::now()))
+                }
+            }
+        }
+        let dispatch =
+            self.sound.pairing.is_none() || matches!(self.sound.pending.front(), Some(Cmd::Probe));
+        if let Some(cmd) = dispatch.then(|| self.sound.pending.pop_front()).flatten() {
             if matches!(cmd, Cmd::Play(_) | Cmd::Resume) {
                 self.playing = None;
                 self.sound.status = "Запускаю Spotify…".into();
@@ -100,14 +130,21 @@ impl Player {
             } else {
                 self.finder.session.clone()
             };
-            let device = self.sound.device.clone();
+            let mut device = self.sound.device.clone();
+            let mut name = self.sound.name.clone();
+            if !matches!(cmd, Cmd::Play(_) | Cmd::Devices) {
+                if let Some(n) = &self.sound.now {
+                    device.clone_from(&n.id);
+                    name.clone_from(&n.device)
+                }
+            }
             self.load(ctx, move || {
                 let result = if local {
                     e.lock()
                         .map_err(|_| "Перезапустите плеер".to_string())
                         .and_then(|mut e| e.send(&path, &cmd))
                 } else if let Some(s) = session.as_mut() {
-                    sound::connect(s, &cmd, &device)
+                    sound::connect(s, &cmd, &device, &name)
                 } else {
                     Err("Войдите в Spotify".into())
                 };
@@ -134,6 +171,9 @@ impl Player {
             } else {
                 ctx.request_repaint_after(wait)
             }
+        }
+        if self.sound.pairing.is_some() {
+            return;
         }
         if let Some(when) = self.sound.poll_at {
             let wait = when.saturating_duration_since(Instant::now());
@@ -292,7 +332,7 @@ impl Player {
                 })
                 .clicked()
             {
-                self.sound.dialog = true
+                self.toggle_devices()
             }
             if self.busy {
                 ui.spinner();
@@ -587,150 +627,6 @@ fn subtitle(h: &Hit) -> String {
     format!("{}{}", if h.explicit { "[E]  " } else { "" }, label)
 }
 
-impl Player {
-    pub(super) fn spotify_bar(&mut self, ctx: &egui::Context, ui: &mut Ui) {
-        let Some(n) = self.sound.now.clone() else {
-            return;
-        };
-        if n.running {
-            ctx.request_repaint_after(Duration::from_millis(450));
-        }
-        ui.horizontal(|ui| {
-            self.art.show(ui, &n.hit, 48.);
-            ui.allocate_ui_with_layout(
-                vec2((ui.available_width() - 475.).max(92.), 48.),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.;
-                    clipped(ui, &n.hit.name, C::WHITE);
-                    clipped(ui, &format!("Spotify  ·  {}", subtitle(&n.hit)), ACC);
-                },
-            );
-            if ui.button("Назад").clicked() {
-                self.spotify_cmd(Cmd::Prev)
-            }
-            if ui
-                .add(primary(if n.running {
-                    "Пауза"
-                } else {
-                    "Играть"
-                }))
-                .clicked()
-            {
-                self.toggle(ctx)
-            }
-            if ui.button("Далее").clicked() {
-                self.spotify_cmd(Cmd::Next)
-            }
-            if ui.button("Звук").on_hover_text(&n.device).clicked() {
-                self.sound.dialog = true
-            }
-            if ui
-                .button("Скрыть")
-                .on_hover_text("Поставить на паузу и вернуться к локальным файлам")
-                .clicked()
-            {
-                if n.running {
-                    self.spotify_cmd(Cmd::Pause)
-                }
-                self.sound.now = None;
-                self.sound.poll_at = None;
-            }
-            if let Some(gain) = n.volume {
-                let mut v = self.sound.gain.unwrap_or(gain);
-                ui.spacing_mut().slider_width = 76.;
-                let r = ui
-                    .add(egui::Slider::new(&mut v, 0..=100).show_value(false))
-                    .on_hover_text(format!("Громкость  {gain} %"));
-                if r.changed() {
-                    self.sound.gain = Some(v)
-                }
-                if r.drag_stopped() || r.changed() && !r.dragged() {
-                    self.sound.gain = None;
-                    self.spotify_cmd(Cmd::Volume(v))
-                }
-            }
-        });
-        if n.hit.ms > 0 {
-            ui.horizontal(|ui| {
-                let mut v = self.sound.seek.unwrap_or_else(|| self.sound.pos());
-                hint(ui, &clock(v));
-                ui.spacing_mut().slider_width = (ui.available_width() - 65.).max(100.);
-                let r = ui.add(egui::Slider::new(&mut v, 0..=n.hit.ms).show_value(false));
-                if r.changed() {
-                    self.sound.seek = Some(v)
-                }
-                if r.drag_stopped() || r.changed() && !r.dragged() {
-                    self.sound.seek = None;
-                    self.spotify_cmd(Cmd::Seek(v))
-                }
-                hint(ui, &clock(n.hit.ms))
-            });
-        }
-    }
-    pub(super) fn audio_dialog(&mut self, ctx: &egui::Context) {
-        if !self.sound.dialog {
-            return;
-        }
-        egui::Window::new("Звук Spotify").collapsible(false).resizable(false).show(ctx,|ui|{
-     ui.set_width(460.);
-     ui.add_enabled_ui(!self.busy&&self.sound.pending.is_empty(),|ui|{
-       ui.horizontal(|ui|{
-          if ui.selectable_label(!self.sound.local,"Spotify Connect").clicked()&&self.sound.local{
-              self.reset_audio();self.sound.dialog=true
-          }
-          if ui.selectable_label(self.sound.local,"На этом ПК · Soloist").clicked()&&!self.sound.local{
-              self.sound.local=true;self.sound.devices.clear();self.sound.now=None;self.sound.poll_at=None;self.sound.status.clear();
-          }
-       });
-       ui.separator();
-       if self.sound.local{
-         ui.label("1. Скачайте Windows x86_64 с сайта Spotify и распакуйте архив.");
-         ui.horizontal(|ui|{
-           ui.hyperlink_to("Скачать Soloist ↗","https://developer.spotify.com/personal/documentation/soloist/reference/downloads-and-updates");
-           #[cfg(windows)]
-           if ui.button("Выбрать soloist.exe").clicked(){
-              if let Some(path)=rfd::FileDialog::new().add_filter("Soloist",&["exe"]).pick_file(){self.sound.path=path}
-           }
-         });
-         if !self.sound.path.as_os_str().is_empty(){clipped(ui,&self.sound.path.to_string_lossy(),DIM)}
-         ui.label("2. При первом запуске вставьте личный ключ Soloist.");
-         ui.hyperlink_to("Получить ключ Spotify Soloist ↗","https://developer.spotify.com/dashboard/soloist");
-         ui.add(TextEdit::singleline(&mut self.sound.key).password(true).hint_text("Soloist API key").desired_width(436.));
-         hint(ui,"Ключ получает выбранный файл. Используйте только официальный soloist.exe. Ключ сохраняет сам Soloist в профиле Windows.");
-         if ui.add_enabled(self.sound.path.is_file(),primary("Запустить Soloist")).clicked(){self.start_engine(ctx)}
-         ui.label("3. Один раз выберите Resonara в меню устройств Spotify на том же Wi-Fi. Затем запускайте песни здесь.");
-       }else{
-         ui.label("Для Premium. Откройте Spotify на ПК или другом устройстве, войдите в тот же аккаунт и выберите, где должен звучать трек.");
-         if self.finder.session.as_ref().is_some_and(|s|s.controls){
-           if ui.button("Обновить устройства").clicked(){self.spotify_cmd(Cmd::Devices)}
-           if ui.selectable_label(self.sound.device.is_empty(),"Активное устройство Spotify").clicked(){self.sound.device.clear();self.sound.name.clear();}
-           ScrollArea::vertical().max_height(146.).show(ui,|ui|{
-             for d in &self.sound.devices{
-               if ui.selectable_label(self.sound.device==d.id,format!("{}{}",d.name,if d.active{"  ·  активно"}else{""})).clicked(){
-                 self.sound.name=d.name.clone();self.sound.device=d.id.clone()
-               }
-             }
-           });
-         }else{
-           hint(ui,"Для управления звуком разрешите доступ к устройствам Spotify при входе. Для Alpha 2 понадобится повторный вход.");
-           if ui.add(primary("Разрешить управление Spotify")).clicked(){
-             self.sound.dialog=false;self.finder.settings=true;
-             if let Some(s)=&self.finder.session{self.finder.id=s.id.clone();self.login(ctx)}
-           }
-         }
-       }
-       if let Some(h)=self.sound.preview.clone(){
-         if ui.add(primary("▶ Запустить выбранную запись")).on_hover_text(&h.name).clicked(){self.spotify_cmd(Cmd::Play(h))}
-       }
-     });
-     if self.busy{ui.spinner();}
-     if !self.sound.status.is_empty(){ui.label(&self.sound.status);}
-     if ui.button("Закрыть").clicked(){self.sound.key.zeroize();self.sound.dialog=false}
-   });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,7 +716,7 @@ mod tests {
         let mut p = Player::new(None);
         p.finder.session = Some(spotify::Session::new("1".repeat(32), String::new()));
         p.spotify_cmd(Cmd::Play(sample().hits[1].clone()));
-        assert!(p.sound.dialog && p.sound.pending.is_empty());
+        assert!(!p.sound.dialog && p.sound.pending.is_empty() && !p.sound.status.is_empty());
         p.finder.session = None;
         p.query = "Lin".into();
         let ctx = egui::Context::default();
@@ -841,7 +737,13 @@ mod tests {
         p.finder.suggest = true;
         p.sound.accept(
             Some(Cmd::Play(p.finder.page.hits[1].clone())),
-            Ok(sound::Output::Sent),
+            Ok(sound::Output::State(Some(sound::Now {
+                hit: p.finder.page.hits[1].clone(),
+                running: true,
+                volume: Some(46),
+                device: "PC".into(),
+                ..Default::default()
+            }))),
         );
         let c = egui::Context::default();
         style(&c);

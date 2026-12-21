@@ -64,7 +64,10 @@ impl Player {
                 for (v, name) in [
                     (View::Search, "Поиск".to_string()),
                     (View::Collection, "Медиатека".into()),
-                    (View::Queue, format!("Очередь   {}", self.db.queue.len())),
+                    (
+                        View::Queue,
+                        format!("Очередь   {}", self.db.queue.len() + self.sound.queue.len()),
+                    ),
                     (View::Remote, "Пульт Windows".into()),
                 ] {
                     if nav(ui, &name, v == self.view) {
@@ -123,98 +126,6 @@ impl Player {
         self.add_to_new = t;
         self.new_name.clear();
         self.show_new = true
-    }
-    pub(super) fn bottom(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("bar")
-            .frame(panel(SIDE, 15))
-            .show(ctx, |ui| {
-                if self.sound.now.is_some() {
-                    self.spotify_bar(ctx, ui);
-                } else {
-                    ui.horizontal(|ui| {
-                        let w = ui.available_width();
-                        ui.allocate_ui_with_layout(
-                            vec2(w * 0.33, 51.),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                if let Some(t) = &self.db.paused_at {
-                                    clipped(ui, &t.title, C::WHITE);
-                                    let label = match &self.playing {
-                                        Some(p) if p.sink.is_paused() => "Пауза",
-                                        Some(p) if p.sink.empty() => "Загрузка…",
-                                        Some(_) => "Играет",
-                                        None => "Остановлено",
-                                    };
-                                    clipped(ui, &format!("{}   ·   {}", t.label(), label), ACC);
-                                } else {
-                                    clipped(ui, "Выберите трек", C::WHITE);
-                                    hint(ui, "Пробел для паузы")
-                                }
-                            },
-                        );
-                        if ui
-                            .add_enabled(!self.history.is_empty(), Button::new("Назад"))
-                            .clicked()
-                        {
-                            self.back(ctx)
-                        }
-                        let txt = if self.playing.as_ref().is_some_and(|p| !p.sink.is_paused()) {
-                            "Пауза"
-                        } else {
-                            "Играть"
-                        };
-                        if ui
-                            .add_enabled(
-                                self.db.paused_at.is_some() || !self.db.queue.is_empty(),
-                                primary(txt),
-                            )
-                            .clicked()
-                        {
-                            self.toggle(ctx)
-                        }
-                        if ui
-                            .add_enabled(
-                                self.db.paused_at.is_some() || !self.db.queue.is_empty(),
-                                Button::new("Далее"),
-                            )
-                            .clicked()
-                        {
-                            self.next(ctx)
-                        }
-                        if ui
-                            .add_enabled(self.playing.is_some(), Button::new("Стоп"))
-                            .clicked()
-                        {
-                            self.playing = None
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().slider_width = 95.;
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut self.volume, 0.0..=1.0)
-                                        .show_value(false),
-                                )
-                                .on_hover_text("Громкость плеера")
-                                .changed()
-                            {
-                                if let Some(p) = &self.playing {
-                                    p.sink.set_volume(self.volume)
-                                }
-                            }
-                            hint(ui, &format!("{} %", (self.volume * 100.).round()))
-                        });
-                    });
-                }
-                if !self.sound.status.is_empty() && !self.sound.dialog {
-                    clipped(ui, &self.sound.status, ACC);
-                }
-                if !self.error.is_empty() {
-                    clipped(ui, &self.error, C::LIGHT_RED)
-                }
-                if !self.msg.is_empty() {
-                    clipped(ui, &self.msg, DIM)
-                }
-            });
     }
     fn spotify_dialog(&mut self, ctx: &egui::Context) {
         if !self.finder.settings {
