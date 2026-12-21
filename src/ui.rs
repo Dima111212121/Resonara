@@ -318,12 +318,16 @@ impl Player {
             else{self.msg="Не удалось удалить данные входа Windows.".into()}
          }
       }else{
-         ui.label("1. Создайте приложение Web API в Spotify Dashboard.");
-         ui.hyperlink_to("Открыть Spotify Dashboard ↗","https://developer.spotify.com/dashboard");
-         ui.label("2. Добавьте этот Redirect URI и сохраните настройки.");
-         ui.horizontal(|ui|{ui.monospace(spotify::REDIRECT);if ui.button("Копировать").clicked(){ctx.copy_text(spotify::REDIRECT.into())}});
-         ui.label("3. Введите публичный Client ID приложения.");
-         ui.add(TextEdit::singleline(&mut self.finder.id).hint_text("Client ID").desired_width(435.).char_limit(64));
+         let configured=spotify::valid_id(self.finder.id.trim());
+         if configured {ui.label("Resonara готова к входу. Подтвердите подключение в браузере.");}
+         egui::CollapsingHeader::new("Настроить Client ID").default_open(!configured).show(ui,|ui|{
+            ui.label("1. Откройте приложение в Spotify Dashboard или создайте его.");
+            ui.hyperlink_to("Открыть Spotify Dashboard ↗","https://developer.spotify.com/dashboard");
+            ui.label("2. Укажите этот Redirect URI и сохраните настройки.");
+            ui.horizontal(|ui|{ui.monospace(spotify::REDIRECT);if ui.button("Копировать").clicked(){ctx.copy_text(spotify::REDIRECT.into())}});
+            ui.label("3. Введите публичный Client ID приложения.");
+            ui.add(TextEdit::singleline(&mut self.finder.id).hint_text("Client ID").desired_width(435.).char_limit(64));
+         });
          hint(ui,"Не вводите Client Secret или пароль. Разрешение на поиск выдаётся на сайте Spotify. Данные входа сохраняются в диспетчере учётных данных Windows.");
          if let Some(flag)=&self.finder.cancel{
              ui.horizontal(|ui|{
@@ -362,7 +366,7 @@ impl Player {
         });
     }
     ui.add_space(5.);ui.separator();
-    let visible:Vec<usize>=self.items().iter().enumerate().filter(|(_,t)|(!self.only_playable||self.available(t)||self.view==View::Queue)&&t.matches(&self.filter)).map(|(i,_)|i).collect();
+    let visible:Vec<usize>=self.items().iter().enumerate().filter(|(_,t)|(!self.only_playable||self.available(t)||self.view==View::Queue||(self.view==View::Search&&self.finder.source!=Catalog::Local))&&t.matches(&self.filter)).map(|(i,_)|i).collect();
     if visible.is_empty()&&!self.busy{
        ui.add_space(22.);
        ui.vertical_centered(|ui|{

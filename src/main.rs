@@ -112,6 +112,7 @@ impl Player {
             error,
             query: String::new(),
             finder: Search {
+                id: spotify::configured_id(),
                 session: if cfg!(test) {
                     None
                 } else {
@@ -423,9 +424,9 @@ impl Player {
                 _ if cancelled => self.msg = "Вход отменён.".to_owned(),
                 Ok(Reply::Login(session)) => {
                     let saved = session.remember();
+                    self.finder.id = session.id.clone();
                     self.finder.session = Some(session);
                     self.finder.settings = false;
-                    self.finder.id.clear();
                     self.choose(Catalog::Spotify);
                     self.msg = if saved {
                         "Spotify подключён.".into()

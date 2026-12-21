@@ -28,6 +28,24 @@ const MAX: usize = 10;
 pub fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
+/// An optional public application ID travels alongside the portable player.
+/// Do not put OAuth tokens, secrets or passwords in this file.
+pub fn configured_id() -> String {
+    if cfg!(test) {
+        return String::new();
+    }
+    std::env::current_exe()
+        .ok()
+        .map(|p| p.with_file_name("spotify-client-id.txt"))
+        .and_then(|p| std::fs::File::open(p).ok())
+        .and_then(|f| {
+            let mut s = String::new();
+            f.take(128).read_to_string(&mut s).ok()?;
+            Some(s.trim().to_owned())
+        })
+        .filter(|s| valid_id(s))
+        .unwrap_or_default()
+}
 fn random() -> Result<String, String> {
     let mut buf = [0u8; 32];
     SystemRandom::new()
