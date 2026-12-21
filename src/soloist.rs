@@ -6,7 +6,7 @@ use super::{
 use serde_json::Value;
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -49,6 +49,13 @@ fn command(p: &Path) -> Command {
     c
 }
 fn wait(mut child: Child) -> Result<std::process::Output, String> {
+    // Drain command output concurrently so a full Windows pipe cannot stall ctl.
+    let pump = child.stdout.take().map(|pipe| {
+        thread::spawn(move || {
+            let mut data = Vec::new();
+            pipe.take(1024 * 1024).read_to_end(&mut data).map(|_| data)
+        })
+    });
     let limit = Instant::now() + Duration::from_secs(12);
     while child.try_wait().map_err(|e| e.to_string())?.is_none() {
         if Instant::now() > limit {
@@ -58,7 +65,14 @@ fn wait(mut child: Child) -> Result<std::process::Output, String> {
         }
         thread::sleep(Duration::from_millis(35));
     }
-    child.wait_with_output().map_err(|e| e.to_string())
+    let mut output = child.wait_with_output().map_err(|e| e.to_string())?;
+    if let Some(pump) = pump {
+        output.stdout = pump
+            .join()
+            .map_err(|_| "Сбой чтения Soloist")?
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(output)
 }
 #[derive(Default)]
 pub struct Engine {

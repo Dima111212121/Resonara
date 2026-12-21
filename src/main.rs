@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod audio;
 mod catalog;
+mod covers;
+mod discovery;
 mod library;
 mod remote;
 mod soloist;
@@ -13,6 +15,9 @@ use audio::Playback;
 use eframe::egui::{self, Color32 as C};
 use library::{move_item, Library, Source, Track};
 use remote::{Command, Remote};
+use sound::Cmd;
+use spotify::{Hit, Kind};
+use std::time::Instant;
 use std::{path::PathBuf, sync::mpsc, time::Duration};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,12 +44,23 @@ struct Search {
     settings: bool,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     submitted: String,
+    page: spotify::Page,
+    kind: Kind,
+    deadline: Option<Instant>,
+    cursor: Option<usize>,
+    suggest: bool,
     more: bool,
     offset: usize,
 }
 enum Reply {
     Login(spotify::Session),
-    Spotify(spotify::Session, Result<spotify::Page, String>, usize),
+    Spotify(
+        spotify::Session,
+        Result<Box<spotify::Page>, String>,
+        usize,
+        String,
+    ),
+    Transport(Box<sound::Report>),
     Search(Vec<Track>, String),
     Resolved(Track),
 }
@@ -68,6 +84,8 @@ struct Player {
     error: String,
     query: String,
     finder: Search,
+    sound: sound::Sound,
+    art: covers::Covers,
     updater: updates::Manager,
     only_playable: bool,
     failed: Vec<(Source, String)>,
@@ -116,6 +134,8 @@ impl Player {
             error,
             query: String::new(),
             updater: updates::Manager::default(),
+            sound: sound::Sound::new(),
+            art: Default::default(),
             finder: Search {
                 id: spotify::configured_id(),
                 session: if cfg!(test) {
@@ -151,6 +171,8 @@ impl Player {
         }
     }
     fn switch(&mut self, v: View) {
+        self.finder.suggest = false;
+        self.finder.deadline = None;
         self.view = v;
         self.filter.clear();
         self.msg.clear()
@@ -186,6 +208,10 @@ impl Player {
             return;
         }
         self.finder.source = source;
+        self.finder.kind = Kind::All;
+        self.finder.page = Default::default();
+        self.finder.deadline = None;
+        self.finder.suggest = false;
         self.results.clear();
         self.finder.more = false;
         self.finder.submitted.clear();
@@ -204,6 +230,11 @@ impl Player {
     }
     fn search(&mut self, ctx: &egui::Context) {
         let q = self.query.trim().to_string();
+        if self.busy && self.finder.source == Catalog::Spotify {
+            self.finder.deadline = Some(Instant::now());
+            return;
+        }
+        self.finder.deadline = None;
         if self.busy || q.is_empty() {
             return;
         }
@@ -239,12 +270,12 @@ impl Player {
         let q = self.finder.submitted.clone();
         if let Some(mut session) = self.finder.session.clone() {
             self.load(ctx, move || {
-                let result = session.search(&q, offset);
-                Ok(Reply::Spotify(session, result, offset))
+                let result = session.search(&q, offset).map(Box::new);
+                Ok(Reply::Spotify(session, result, offset, q))
             })
         } else {
-            self.web_search(ctx, 0);
-            self.msg = "Для результатов в самом плеере подключите Spotify.".into()
+            self.finder.settings = true;
+            self.msg = "Подключите Spotify для поиска в Resonara.".into()
         }
     }
     fn add_file(&mut self, path: PathBuf) {
@@ -284,6 +315,16 @@ impl Player {
             .collect()
     }
     fn play(&mut self, t: Track, ctx: &egui::Context) {
+        if let Some(hit) = Hit::from_track(&t) {
+            self.spotify_cmd(Cmd::Play(hit));
+            return;
+        }
+        if self.sound.now.as_ref().is_some_and(|n| n.running) {
+            self.msg = "Сначала поставьте Spotify на паузу.".into();
+            return;
+        }
+        self.sound.now = None;
+        self.sound.poll_at = None;
         self.playing = None;
         if let Some(old) = self.db.paused_at.replace(t.clone()) {
             if old.src != t.src {
@@ -305,6 +346,10 @@ impl Player {
         self.save();
     }
     fn next(&mut self, ctx: &egui::Context) {
+        if self.sound.now.as_ref().is_some_and(|n| n.running) {
+            self.msg = "Сначала поставьте Spotify на паузу.".into();
+            return;
+        }
         while self.db.queue.first().is_some_and(|t| !self.available(t)) {
             self.db.queue.remove(0);
         }
@@ -328,6 +373,10 @@ impl Player {
         }
     }
     fn toggle(&mut self, ctx: &egui::Context) {
+        if let Some(n) = &self.sound.now {
+            self.spotify_cmd(if n.running { Cmd::Pause } else { Cmd::Resume });
+            return;
+        }
         if let Some(p) = &self.playing {
             if p.sink.is_paused() {
                 p.sink.play()
@@ -335,7 +384,9 @@ impl Player {
                 p.sink.pause()
             }
         } else if let Some(t) = self.db.paused_at.clone() {
-            if let Source::Page(url) = &t.src {
+            if let Some(h) = Hit::from_track(&t) {
+                self.spotify_cmd(Cmd::Play(h))
+            } else if let Source::Page(url) = &t.src {
                 self.open(url, ctx)
             } else {
                 self.failed.retain(|(s, _)| s != &t.src);
@@ -372,6 +423,10 @@ impl Player {
                 if let Source::Page(url) = t.src {
                     self.open(&url, ctx)
                 }
+            }
+            Action::Enqueue if spotify::track_uri(&t).is_some() => {
+                self.spotify_cmd(Cmd::Queue(Hit::from_track(&t).unwrap()));
+                return;
             }
             Action::Enqueue if !self.available(&t) => return,
             Action::Enqueue => {
@@ -432,7 +487,12 @@ impl Player {
                     self.finder.id = session.id.clone();
                     self.finder.session = Some(session);
                     self.finder.settings = false;
+                    self.sound.status.clear();
                     self.choose(Catalog::Spotify);
+                    if self.sound.preview.is_some() && !self.sound.local {
+                        self.sound.dialog = true;
+                        self.sound.add(Cmd::Devices)
+                    }
                     self.msg = if saved {
                         "Spotify подключён.".into()
                     } else {
@@ -442,26 +502,43 @@ impl Player {
                         self.search(ctx)
                     }
                 }
-                Ok(Reply::Spotify(session, result, offset)) => {
+                Ok(Reply::Transport(report)) => {
+                    let sound::Report {
+                        session,
+                        cmd,
+                        result,
+                    } = *report;
+                    if let Some(session) = session {
+                        let _ = session.remember();
+                        self.finder.session = Some(session);
+                    }
+                    self.sound.accept(cmd, result);
+                }
+                Ok(Reply::Spotify(session, result, offset, q)) => {
+                    let _ = session.remember();
                     self.finder.session = Some(session);
-                    match result {
-                        Ok(page) => {
-                            let saved = self.finder.session.as_ref().is_some_and(|s| s.remember());
-                            self.finder.more = page.more;
-                            self.finder.offset = offset;
-                            for t in page.items {
-                                if !self.results.iter().any(|r| r.src == t.src) {
-                                    self.results.push(t)
+                    if self.finder.source == Catalog::Spotify && self.query.trim() == q {
+                        match result {
+                            Ok(page) => {
+                                self.finder.more = page.more;
+                                self.finder.offset = offset;
+                                if offset == 0 {
+                                    self.finder.page = *page
+                                } else {
+                                    self.finder.page.append(*page)
+                                }
+                                self.results = self.finder.page.items.clone();
+                                if self.finder.page.hits.is_empty()
+                                    && self.finder.page.best.is_none()
+                                {
+                                    self.msg = "В Spotify нет результатов. Измените запрос.".into()
                                 }
                             }
-                            if self.results.is_empty() {
-                                self.msg =
-                                    "Spotify не нашёл совпадений. Попробуйте другой запрос.".into()
-                            } else if !saved {
-                                self.msg = "Не удалось сохранить вход в Windows.".into()
+                            Err(e) => {
+                                self.finder.suggest = false;
+                                self.msg = e
                             }
                         }
-                        Err(e) => self.msg = e,
                     }
                 }
                 Err(e) => self.msg = e,
@@ -507,8 +584,11 @@ impl Player {
     }
     fn show(&mut self, ctx: &egui::Context) {
         self.poll(ctx);
+        self.art.poll(ctx);
+        self.tick_spotify(ctx);
         if !ctx.wants_keyboard_input()
             && !self.updater.open
+            && !self.sound.dialog
             && !self.finder.settings
             && !self.show_new
             && !self.show_link
@@ -529,6 +609,10 @@ impl Player {
         self.sidebar(ctx);
         self.content(ctx);
         self.dialogs(ctx);
+        self.audio_dialog(ctx);
+        if !self.sound.pending.is_empty() && !self.busy {
+            ctx.request_repaint()
+        }
         self.updater.display(
             ctx,
             !self.busy

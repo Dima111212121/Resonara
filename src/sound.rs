@@ -175,7 +175,7 @@ impl Sound {
                     }
                     _ => {}
                 }
-                refresh = true
+                refresh = self.now.is_some() || !self.queue.is_empty()
             }
             Ok(Output::State(now)) => {
                 if let Some(n) = &now {

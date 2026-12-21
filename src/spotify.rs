@@ -176,7 +176,7 @@ pub struct Session {
     retry: Option<Instant>,
 }
 impl Session {
-    fn new(id: String, refresh: String) -> Self {
+    pub(super) fn new(id: String, refresh: String) -> Self {
         Self {
             id,
             access: String::new(),
@@ -529,7 +529,7 @@ impl Page {
         }
     }
 }
-fn read_page(v: &serde_json::Value, offset: usize) -> Result<Page, String> {
+pub(super) fn read_page(v: &serde_json::Value, offset: usize) -> Result<Page, String> {
     let mut page = Page::default();
     for kind in [Kind::Artist, Kind::Track, Kind::Album, Kind::Playlist] {
         let key = format!("{}s", kind.api());
