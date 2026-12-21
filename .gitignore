@@ -1,0 +1,13 @@
+/target/
+/dist/
+.env
+.env.*
+**/*.local.json
+*.log
+*.pdb
+*.exe
+*.key
+*.p8
+.idea/
+.vscode/
+.DS_Store

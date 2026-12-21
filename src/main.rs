@@ -1,0 +1,2 @@
+mod library;
+fn main() {}
