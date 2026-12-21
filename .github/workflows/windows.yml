@@ -2,6 +2,9 @@ name: Windows
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.90.0
+  CARGO_PROFILE_DEV_DEBUG: "0"
 jobs:
   test:
     runs-on: windows-latest
@@ -10,7 +13,46 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.90.0 --profile minimal --component rustfmt,clippy
-      - run: cargo +1.90.0 fmt --check
-      - run: cargo +1.90.0 clippy --locked --all-targets -- -D warnings
-      - run: cargo +1.90.0 test --locked
-      - run: cargo +1.90.0 build --locked --release
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - name: Verify and package Windows x64
+        run: python scripts/package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 5
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release: v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+          path: dist
+      - name: Publish verified assets to GitHub Releases
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS.txt
+          zip=(Resonara-Windows-x64-*.zip)
+          version="${zip[0]#Resonara-Windows-x64-}"
+          version="${version%.zip}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]]
+          [[ "${MESSAGE%%$'\n'*}" == "release: v$version" ]]
+          extra=()
+          if [[ "$version" == *-* ]]; then extra+=(--prerelease); fi
+          gh release create "v$version" --target "$GITHUB_SHA" --title "Resonara $version" \
+            "${extra[@]}" --generate-notes \
+            --notes "Windows x64. Для первого запуска скачайте ZIP и распакуйте папку. Запустите resonara.exe. Отдельный EXE нужен для обновления из плеера. Для поиска в Spotify подключите свой Client ID. Сборка без подписи Authenticode." \
+            "${zip[0]}" resonara-windows-x64.exe SHA256SUMS.txt
