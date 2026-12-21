@@ -1,12 +1,13 @@
 [package]
 name = "resonara"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 edition = "2021"
 publish = false
 default-run = "resonara"
 license = "MIT"
 
 [dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["jpeg","png"] }
 base64 = "0.22"
 ring = "0.17"
 webbrowser = "1.2"

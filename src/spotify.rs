@@ -1,5 +1,5 @@
 //! Spotify catalog, isolated from the local playback queue.
-//! Authorization code with PKCE for a public desktop client. We need no user scopes.
+//! Authorization code with PKCE for a public desktop client. Only playback controls and device status are requested.
 use crate::library::{Source, Track};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use ring::{
@@ -24,6 +24,7 @@ const HOST: &str = "127.0.0.1:43821";
 const TOKEN: &str = "https://accounts.spotify.com/api/token";
 const SEARCH: &str = "https://api.spotify.com/v1/search";
 const MAX: usize = 10;
+const SCOPES: &str = "user-read-playback-state user-modify-playback-state";
 
 pub fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -63,6 +64,7 @@ fn authorization(id: &str, verifier: &str, state: &str) -> Result<Url, String> {
     u.query_pairs_mut().extend_pairs([
         ("client_id", id),
         ("response_type", "code"),
+        ("scope", SCOPES),
         ("redirect_uri", REDIRECT),
         ("code_challenge_method", "S256"),
         ("code_challenge", &challenge),
@@ -170,6 +172,8 @@ pub struct Session {
     access: String,
     refresh: String,
     until: Instant,
+    pub controls: bool,
+    retry: Option<Instant>,
 }
 impl Session {
     fn new(id: String, refresh: String) -> Self {
@@ -178,11 +182,19 @@ impl Session {
             access: String::new(),
             refresh,
             until: Instant::now(),
+            controls: false,
+            retry: None,
         }
     }
     pub fn restore() -> Option<Self> {
         let (id, refresh) = vault::read()?;
-        (valid_id(&id) && !refresh.is_empty()).then(|| Self::new(id, refresh))
+        let controls = refresh.starts_with("player-v2\n");
+        let token = refresh.strip_prefix("player-v2\n").unwrap_or(&refresh);
+        (valid_id(&id) && !token.is_empty()).then(|| {
+            let mut s = Self::new(id, token.to_string());
+            s.controls = controls;
+            s
+        })
     }
     fn accept(&mut self, g: Grant) -> Result<(), String> {
         if g.access_token.is_empty() {
@@ -197,7 +209,14 @@ impl Session {
         Ok(())
     }
     pub fn remember(&self) -> bool {
-        !self.refresh.is_empty() && vault::save(&self.id, &self.refresh)
+        if self.refresh.is_empty() {
+            return false;
+        }
+        if self.controls {
+            vault::save(&self.id, &format!("player-v2\n{}", self.refresh))
+        } else {
+            vault::save(&self.id, &self.refresh)
+        }
     }
     pub fn disconnect() -> bool {
         vault::remove()
@@ -210,24 +229,62 @@ impl Session {
         ]))?;
         self.accept(g)
     }
-    pub fn search(&mut self, q: &str, offset: usize) -> Result<Page, String> {
+    pub fn request(
+        &mut self,
+        method: &str,
+        url: &Url,
+        body: Option<&serde_json::Value>,
+    ) -> Result<Option<serde_json::Value>, String> {
+        if url.scheme() != "https"
+            || url.host_str() != Some("api.spotify.com")
+            || url.port().is_some()
+        {
+            return Err("Недопустимый адрес Spotify".into());
+        }
+        if let Some(wait) = self
+            .retry
+            .and_then(|t| t.checked_duration_since(Instant::now()))
+        {
+            return Err(format!(
+                "Лимит Spotify. Повторите через {} с.",
+                wait.as_secs() + 1
+            ));
+        }
         if Instant::now() >= self.until {
-            self.refresh()?
+            self.refresh()?;
         }
         let http = agent();
-        let url = search_url(q, offset);
-        let fetch = |token: &str| {
-            http.get(url.as_str())
-                .set("Authorization", &format!("Bearer {token}"))
-                .call()
-        };
-        let mut r = fetch(&self.access);
-        if matches!(r, Err(ureq::Error::Status(401, _))) {
-            self.refresh()?;
-            r = fetch(&self.access)
+        for pass in 0..2 {
+            let req = http
+                .request(method, url.as_str())
+                .set("Authorization", &format!("Bearer {}", self.access));
+            let r = match body {
+                Some(v) => req
+                    .set("Content-Type", "application/json")
+                    .send_string(&v.to_string()),
+                None => req.call(),
+            };
+            match r{
+                Err(ureq::Error::Status(401,_)) if pass==0=>self.refresh()?,
+                Err(ureq::Error::Status(429,r))=>{
+                   let seconds=r.header("Retry-After").and_then(|s|s.parse::<u32>().ok()).unwrap_or(30).max(1);
+                   self.retry=Some(Instant::now()+Duration::from_secs(seconds.into()));
+                   return Err(format!("Лимит Spotify. Повторите через {seconds} с."))
+                }
+                Err(ureq::Error::Status(404,_))=>return Err("Нет устройства. Откройте «Звук», выберите подключённое устройство или настройте Soloist.".into()),
+                Err(ureq::Error::Status(403,_))=>return Err("Spotify отклонил запрос. Проверьте Premium, доступность трека, устройство и права входа.".into()),
+                Ok(r) if r.status()==204 || (method!="GET" && matches!(r.status(),200..=202))=>return Ok(None),
+                other=>return parse(other).map(Some)
+            }
         }
-        let root: serde_json::Value = parse(r)?;
-        read_page(&root, offset)
+        Err("Повторите вход в Spotify".into())
+    }
+    pub fn search(&mut self, q: &str, offset: usize) -> Result<Page, String> {
+        let url = search_url(q, offset);
+        let v = self
+            .request("GET", &url, None)?
+            .ok_or("Пустой ответ каталога")?;
+        read_page(&v, offset)
     }
 }
 pub fn login(id: String, cancel: Arc<AtomicBool>) -> Result<Session, String> {
@@ -271,6 +328,7 @@ pub fn login(id: String, cancel: Arc<AtomicBool>) -> Result<Session, String> {
     ]))?;
     let mut session = Session::new(id, String::new());
     session.accept(g)?;
+    session.controls = true;
     Ok(session)
 }
 
@@ -278,56 +336,223 @@ fn search_url(q: &str, offset: usize) -> Url {
     let mut url = Url::parse(SEARCH).unwrap();
     url.query_pairs_mut()
         .append_pair("q", q)
-        .append_pair("type", "track")
+        .append_pair(
+            "type",
+            if offset == 0 {
+                "artist,track,album,playlist"
+            } else {
+                "track"
+            },
+        )
+        .append_pair("best_match", if offset == 0 { "true" } else { "false" })
         .append_pair("limit", &MAX.to_string())
         .append_pair("offset", &offset.to_string());
     url
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Kind {
+    #[default]
+    All,
+    Artist,
+    Track,
+    Album,
+    Playlist,
+}
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Все",
+            Self::Artist => "Исполнители",
+            Self::Track => "Треки",
+            Self::Album => "Альбомы",
+            Self::Playlist => "Плейлисты",
+        }
+    }
+    fn api(self) -> &'static str {
+        match self {
+            Self::All => "",
+            Self::Artist => "artist",
+            Self::Track => "track",
+            Self::Album => "album",
+            Self::Playlist => "playlist",
+        }
+    }
+}
+pub fn uri_for(link: &str) -> Option<String> {
+    let u = crate::library::https(link).ok()?;
+    if u.host_str() != Some("open.spotify.com") || u.port().is_some() {
+        return None;
+    }
+    let mut path = u.path_segments()?;
+    let mut k = path.next()?;
+    if k.starts_with("intl-") {
+        k = path.next()?
+    }
+    let id = path.next()?;
+    if path.any(|s| !s.is_empty()) {
+        return None;
+    }
+    let uri = format!("spotify:{k}:{id}");
+    valid_uri(&uri).then_some(uri)
+}
+pub fn valid_uri(uri: &str) -> bool {
+    let mut s = uri.split(':');
+    s.next() == Some("spotify")
+        && matches!(s.next(), Some("track" | "artist" | "album" | "playlist"))
+        && s.next()
+            .is_some_and(|id| id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        && s.next().is_none()
+}
+pub fn web(uri: &str) -> String {
+    format!(
+        "https://open.spotify.com/{}",
+        uri.trim_start_matches("spotify:").replace(':', "/")
+    )
+}
+pub fn track_uri(t: &Track) -> Option<String> {
+    if let Source::Page(url) = &t.src {
+        uri_for(url).filter(|u| u.starts_with("spotify:track:"))
+    } else {
+        None
+    }
+}
+#[derive(Clone, Default, Debug)]
+pub struct Hit {
+    pub kind: Kind,
+    pub uri: String,
+    pub name: String,
+    pub by: String,
+    pub art: String,
+    pub ms: u64,
+    pub blocked: bool,
+    pub explicit: bool,
+}
+impl Hit {
+    pub fn track(&self) -> Track {
+        Track {
+            title: self.name.clone(),
+            artist: self.by.clone(),
+            src: Source::Page(web(&self.uri)),
+        }
+    }
+    pub fn from_track(t: &Track) -> Option<Self> {
+        Some(Self {
+            kind: Kind::Track,
+            uri: track_uri(t)?,
+            name: t.title.clone(),
+            by: t.artist.clone(),
+            ..Default::default()
+        })
+    }
+}
+pub fn clean(v: &serde_json::Value) -> String {
+    v.as_str()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(240)
+        .collect()
+}
+pub fn hit(row: &serde_json::Value, kind: Kind) -> Option<Hit> {
+    if row["is_local"] == true {
+        return None;
+    }
+    let id = row["id"].as_str()?;
+    let uri = format!("spotify:{}:{id}", kind.api());
+    let name = clean(&row["name"]);
+    if !valid_uri(&uri) || name.is_empty() {
+        return None;
+    }
+    let by = match kind {
+        Kind::Artist => "Исполнитель".to_string(),
+        Kind::Playlist => clean(&row["owner"]["display_name"]),
+        _ => row["artists"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(10)
+            .map(|a| clean(&a["name"]))
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    let images = if kind == Kind::Track {
+        &row["album"]["images"]
+    } else {
+        &row["images"]
+    };
+    let art = images
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| {
+            Some((
+                a["width"].as_u64().unwrap_or(250).abs_diff(200),
+                a["url"].as_str()?,
+            ))
+        })
+        .min_by_key(|(n, _)| *n)
+        .map(|(_, s)| s.to_string())
+        .unwrap_or_default();
+    Some(Hit {
+        kind,
+        uri,
+        name,
+        by,
+        art,
+        blocked: row["is_playable"] == false || row["restrictions"]["reason"].is_string(),
+        ms: row["duration_ms"].as_u64().unwrap_or(0),
+        explicit: row["explicit"] == true,
+    })
+}
+#[derive(Default, Debug)]
 pub struct Page {
     pub items: Vec<Track>,
     pub more: bool,
+    pub hits: Vec<Hit>,
+    pub best: Option<Hit>,
+}
+impl Page {
+    pub fn top(&self) -> Option<&Hit> {
+        self.best.as_ref().or_else(|| self.hits.first())
+    }
+    pub fn append(&mut self, other: Self) {
+        self.more = other.more;
+        for h in other.hits {
+            if !self.hits.iter().any(|v| v.uri == h.uri) {
+                if h.kind == Kind::Track {
+                    self.items.push(h.track())
+                }
+                self.hits.push(h)
+            }
+        }
+    }
 }
 fn read_page(v: &serde_json::Value, offset: usize) -> Result<Page, String> {
-    let data = &v["tracks"];
-    let items = data["items"]
-        .as_array()
-        .ok_or("Нет данных каталога Spotify.")?
-        .iter()
-        .filter_map(|row| {
-            let id = row["id"].as_str()?;
-            if id.len() != 22
-                || !id.bytes().all(|b| b.is_ascii_alphanumeric())
-                || row["is_local"] == true
-            {
-                return None;
+    let mut page = Page::default();
+    for kind in [Kind::Artist, Kind::Track, Kind::Album, Kind::Playlist] {
+        let key = format!("{}s", kind.api());
+        if let Some(rows) = v[&key]["items"].as_array() {
+            for row in rows {
+                if let Some(h) = hit(row, kind) {
+                    if kind == Kind::Track {
+                        page.items.push(h.track())
+                    }
+                    page.hits.push(h)
+                }
             }
-            let title = row["name"]
-                .as_str()?
-                .trim()
-                .chars()
-                .take(260)
-                .collect::<String>();
-            if title.is_empty() {
-                return None;
-            }
-            let artist = row["artists"]
-                .as_array()?
-                .iter()
-                .filter_map(|a| a["name"].as_str())
-                .take(10)
-                .collect::<Vec<_>>()
-                .join(", ");
-            Some(Track {
-                title,
-                artist,
-                src: Source::Page(format!("https://open.spotify.com/track/{id}")),
-            })
-        })
-        .collect();
-    Ok(Page {
-        items,
-        more: data["next"].is_string() && offset + MAX <= 1000,
-    })
+        }
+        let first = &v["best_match"]["items"][0];
+        if first["type"] == kind.api() {
+            page.best = hit(first, kind)
+        }
+    }
+    if !v.is_object() {
+        return Err("Нет данных каталога Spotify.".into());
+    }
+    page.more = v["tracks"]["next"].is_string() && offset + 2 * MAX <= 1000;
+    Ok(page)
 }
 #[cfg(windows)]
 mod vault {
@@ -406,7 +631,7 @@ mod tests {
             .as_str()
             .contains("code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"));
         assert!(!u.as_str().contains("client_secret"));
-        assert!(!u.as_str().contains("scope="));
+        assert!(u.query_pairs().any(|(k, v)| k == "scope" && v == SCOPES));
         assert!(!u.as_str().contains("dBjft"));
         assert!(authorization("not a client id", "a", "b").is_err());
     }
@@ -453,7 +678,7 @@ mod tests {
     fn query_is_data_only() {
         let u = search_url("Музика &type=album", 10);
         assert_eq!(u.host_str(), Some("api.spotify.com"));
-        assert_eq!(u.query_pairs().count(), 4);
+        assert_eq!(u.query_pairs().count(), 5);
         assert!(u.as_str().contains("offset=10"));
     }
 }
