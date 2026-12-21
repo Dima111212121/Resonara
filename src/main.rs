@@ -465,3 +465,35 @@ fn main() -> eframe::Result<()> {
         }),
     )
 }
+
+#[cfg(test)]
+mod integration {
+    use super::*;
+    #[test]
+    #[ignore = "Requires two local test files and an audio device (can be a null sink)"]
+    fn queue_really_advances() {
+        let test = std::env::var_os("RESONARA_TEST_DIR").unwrap();
+        let ctx = egui::Context::default();
+        let mut p = Player::new(None);
+        p.db.queue = vec![
+            Track::file(PathBuf::from(&test).join("first.wav")),
+            Track::link("https://open.spotify.com/track/test", "external").unwrap(),
+            Track::file(PathBuf::from(test).join("second.mp3")),
+        ];
+        p.next(&ctx);
+        let start = std::time::Instant::now();
+        while p.playing.is_some() && start.elapsed() < Duration::from_secs(10) {
+            p.poll(&ctx);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(p.failed.is_empty(), "{:?}", p.failed);
+        assert_eq!(
+            p.history.iter().map(|t| &*t.title).collect::<Vec<_>>(),
+            vec!["first", "second"],
+            "{}",
+            p.msg
+        );
+        assert!(p.db.queue.is_empty());
+        assert!(p.playing.is_none());
+    }
+}
