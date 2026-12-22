@@ -8,17 +8,35 @@ use std::{
 };
 
 const URL: &str = "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip";
-const EXE: &str = "0b4995d489d4c4af4995829e91505b0460fe34f2ac57010ad6ee01bd7dfc21c4";
+const OLD: &str = "0b4995d489d4c4af4995829e91505b0460fe34f2ac57010ad6ee01bd7dfc21c4";
+const EXE: &str = "6ec7a571d3e08c9787cfae369a42cfea311d71692379cbe70b1aa4fc1acfac81";
 const MAX: u64 = 48 * 1024 * 1024;
 const CHANGED:&str="Spotify обновил файл. Скачайте архив с сайта Spotify, распакуйте и выберите soloist.exe вручную.";
+pub(super) fn hash(data: &[u8]) -> String {
+    digest(&SHA256, data)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 fn verified(data: &[u8]) -> bool {
-    data.starts_with(b"MZ")
-        && digest(&SHA256, data)
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-            == EXE
+    data.starts_with(b"MZ") && matches!(hash(data).as_str(), EXE | OLD)
+}
+fn trusted(path: &Path) -> bool {
+    if !path.metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX) {
+        return false;
+    }
+    if fs::read(path).is_ok_and(|b| verified(&b)) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        crate::publisher::spotify(path)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 fn unpack(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     let mut zip =
@@ -31,7 +49,7 @@ fn unpack(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     f.take(MAX + 1)
         .read_to_end(&mut out)
         .map_err(|_| "Архив Spotify повреждён")?;
-    if !verified(&out) {
+    if out.len() as u64 > MAX || out.len() < 1024 || !out.starts_with(b"MZ") {
         return Err(CHANGED.into());
     }
     Ok(out)
@@ -40,12 +58,24 @@ fn target() -> Result<PathBuf, String> {
     Ok(crate::db_path()
         .ok_or("Профиль Windows недоступен")?
         .with_file_name("engine")
-        .join(&EXE[..16])
+        .join("soloist-x64")
         .join("soloist.exe"))
 }
+fn legacy() -> Result<PathBuf, String> {
+    Ok(target()?
+        .parent()
+        .unwrap()
+        .with_file_name(&OLD[..16])
+        .join("soloist.exe"))
+}
+pub fn installed() -> Option<PathBuf> {
+    [target().ok()?, legacy().ok()?]
+        .into_iter()
+        .find(|p| p.is_file())
+}
 pub fn check(p: &Path) -> Result<(), String> {
-    if p == target()? && !fs::read(p).is_ok_and(|b| verified(&b)) {
-        return Err("Файл Soloist повреждён. Установите его заново.".into());
+    if (p == target()? || p == legacy()?) && !trusted(p) {
+        return Err(CHANGED.into());
     }
     Ok(())
 }
@@ -77,19 +107,25 @@ pub fn download() -> Result<PathBuf, String> {
         return Err(CHANGED.into());
     }
     let exe = unpack(bytes)?;
-    let stage = p.with_extension(format!("{}.tmp", std::process::id()));
+    let stage = p.with_file_name(format!("download-{}.exe", std::process::id()));
     let save = || -> std::io::Result<()> {
         fs::create_dir_all(p.parent().unwrap())?;
         let mut f = fs::File::create_new(&stage)?;
         f.write_all(&exe)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&stage, &p)
+        Ok(())
     };
     if save().is_err() {
         let _ = fs::remove_file(stage);
         return Err("Не удалось установить Soloist в профиль Windows.".into());
     }
+    if !trusted(&stage) {
+        let _ = fs::remove_file(stage);
+        return Err(CHANGED.into());
+    }
+    fs::rename(&stage, &p)
+        .map_err(|_| "Не удалось заменить файл Soloist. Закройте его и повторите.")?;
     check(&p)?;
     Ok(p)
 }

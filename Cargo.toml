@@ -1,12 +1,13 @@
 [package]
 name = "resonara"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 edition = "2021"
 publish = false
 default-run = "resonara"
 license = "MIT"
 
 [dependencies]
+tungstenite = { version = "=0.28.0", default-features = false, features = ["handshake"] }
 zip = { version = "=4.6.1", default-features = false, features = ["deflate-flate2"] }
 image = { version = "=0.25.10", default-features = false, features = ["jpeg","png"] }
 base64 = "0.22"
@@ -23,7 +24,7 @@ url = "2.5"
 ureq = {version = "2.12", default-features = false, features = ["tls", "native-certs", "proxy-from-env"]}
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "=0.58.0", features = ["Foundation_Collections", "Media_Control", "Win32_UI_Shell_Common", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_WinRT", "Win32_Foundation", "Win32_Security_Credentials"] }
+windows = { version = "=0.58.0", features = ["Foundation_Collections", "Media_Control", "Win32_UI_Shell_Common", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_WinRT", "Win32_Foundation", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust"] }
 rfd = { version = "0.15", default-features = false }
 
 [profile.release]

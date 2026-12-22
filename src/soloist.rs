@@ -22,26 +22,14 @@ fn config() -> Result<PathBuf, String> {
     Ok(folder()?.with_file_name("soloist-path.json"))
 }
 pub fn saved() -> Option<PathBuf> {
-    let path: PathBuf = serde_json::from_slice(&fs::read(config().ok()?).ok()?).ok()?;
-    valid(&path).then_some(path)
-}
-fn mode_file() -> Result<PathBuf, String> {
-    Ok(folder()?.with_file_name("use-connect"))
-}
-pub fn preferred() -> bool {
-    !mode_file().is_ok_and(|p| p.exists())
-}
-pub fn prefer(local: bool) {
-    if let Ok(p) = mode_file() {
-        if local {
-            let _ = fs::remove_file(p);
-        } else {
-            let _ = fs::write(p, b"connect");
-        }
+    let p: PathBuf = serde_json::from_slice(&fs::read(config().ok()?).ok()?).ok()?;
+    if valid(&p) {
+        Some(p)
+    } else {
+        crate::install::installed()
     }
 }
 pub fn forget() {
-    prefer(true);
     if let Ok(p) = config() {
         let _ = fs::remove_file(p);
     }

@@ -89,9 +89,10 @@ impl Sound {
     pub fn new() -> Self {
         let mut s = Self::default();
         if !cfg!(test) {
+            // An explicit Connect target belongs to this session only.
+            s.local = true;
             if let Some(path) = crate::soloist::saved() {
-                s.path = path;
-                s.local = crate::soloist::preferred()
+                s.path = path
             }
         }
         s
@@ -130,9 +131,6 @@ impl Sound {
         self.devices.clear();
         self.queue.clear();
         self.local = local;
-        if !cfg!(test) {
-            crate::soloist::prefer(local)
-        }
     }
     pub fn add(&mut self, cmd: Cmd) {
         if matches!(cmd, Cmd::Play(_)) {

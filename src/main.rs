@@ -6,6 +6,8 @@ mod covers;
 mod discovery;
 mod install;
 mod library;
+#[cfg(windows)]
+mod publisher;
 mod remote;
 mod soloist;
 mod sound;
