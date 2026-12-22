@@ -22,6 +22,9 @@ fn folder() -> Result<PathBuf, String> {
 fn config() -> Result<PathBuf, String> {
     Ok(folder()?.with_file_name("soloist-path.json"))
 }
+pub fn configured_before() -> bool {
+    config().is_ok_and(|p| p.is_file())
+}
 pub fn saved() -> Option<PathBuf> {
     let p: PathBuf = serde_json::from_slice(&fs::read(config().ok()?).ok()?).ok()?;
     if valid(&p) {
@@ -188,7 +191,14 @@ impl Engine {
             return self.linked(path);
         }
         if matches!(cmd, Cmd::State) {
-            return Ok(Output::State(read_state(&self.snapshot()?)));
+            let v = self.snapshot()?;
+            if v["is_active"] == false {
+                return Ok(Output::Away);
+            }
+            if v["status"] == "buffering" {
+                return Ok(Output::Waiting);
+            }
+            return Ok(Output::State(read_state(&v).map(Box::new)));
         }
         if let Cmd::Repeat(mode) = cmd {
             // Soloist exposes two separate switches, including when turning repeat off.
@@ -256,7 +266,7 @@ impl Engine {
                 let v = self.snapshot()?;
                 if let Some(n) = read_state(&v) {
                     if crate::sound::matches_request(h, &n, &v) {
-                        return Ok(Output::State(Some(n)));
+                        return Ok(Output::State(Some(Box::new(n))));
                     }
                 }
             }
@@ -267,6 +277,18 @@ impl Engine {
         }
         Ok(Output::Sent)
     }
+}
+// Soloist reports an anchor, not necessarily the position at the time of our poll.
+// Same clock model as Spotifast, with a stationary fallback on pause.
+fn progress(v: &Value, now: u64) -> u64 {
+    let anchor = &v["position"];
+    let start = anchor["position_ms"].as_u64().unwrap_or(0);
+    let time = anchor["timestamp_ms"].as_u64().unwrap_or(0);
+    if time == 0 || v["status"] != "playing" {
+        return start;
+    }
+    let speed = anchor["speed"].as_f64().unwrap_or(0.).clamp(0., 4.);
+    start.saturating_add((now.saturating_sub(time) as f64 * speed) as u64)
 }
 fn read_state(v: &Value) -> Option<Now> {
     let d = &v["item"]["decorations"];
@@ -315,7 +337,14 @@ fn read_state(v: &Value) -> Option<Now> {
             blocked: false,
         },
         running: v["status"] == "playing",
-        position: v["position"]["position_ms"].as_u64().unwrap_or(0),
+        position: progress(
+            v,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+        ),
+        context: spotify::clean(&v["context"]["uri"]),
         volume: v["volume"].as_u64().map(|x| x.min(100) as u8),
         device: "Resonara · Soloist".into(),
         id: String::new(),
@@ -354,5 +383,17 @@ mod tests {
         v["is_active"] = Value::Bool(false);
         v["status"] = Value::String("playing".into());
         assert!(read_state(&v).is_none());
+    }
+
+    #[test]
+    fn nested_spotifast_metadata_and_clock() {
+        let mut v = json!({"is_active":true,"status":"playing","item":{"uri":"spotify:track:abcdefghijklmnopqrstuv","decorations":{"identity":{"name":"Numb"},"playback":{"duration_ms":184000},"creators":[{"entity":{"decorations":{"identity":{"name":"Linkin Park"}}}}],"parent":{"entity":{"decorations":{"visual_identity":{"cover":[{"size":"default","url":"https://i.scdn.co/image/abc"}]}}}}}},"position":{"position_ms":2200,"timestamp_ms":10000,"speed":1.0}});
+        let n = read_state(&v).unwrap();
+        assert_eq!(n.hit.by, "Linkin Park");
+        assert_eq!(n.hit.art, "https://i.scdn.co/image/abc");
+        assert_eq!(progress(&v, 12400), 4600);
+        assert_eq!(progress(&v, 9000), 2200);
+        v["status"] = json!("paused");
+        assert_eq!(progress(&v, 12400), 2200);
     }
 }

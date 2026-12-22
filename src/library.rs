@@ -294,4 +294,18 @@ mod tests {
         assert_eq!(b.lists[0].name, "Вечер");
         fs::remove_file(&path).unwrap();
     }
+
+    #[test]
+    fn old_paused_item_is_history_not_now_playing() {
+        let mut l = Library {
+            paused_at: Some(Track::file("recording.mp3".into())),
+            ..Default::default()
+        };
+        l.start_idle();
+        assert!(l.paused_at.is_none());
+        assert_eq!(l.recent.len(), 1);
+        let mut l: Library = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
+        l.start_idle();
+        assert!(l.paused_at.is_none() && l.recent.len() == 1 && !l.prefer_connect);
+    }
 }

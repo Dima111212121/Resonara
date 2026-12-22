@@ -238,6 +238,7 @@ impl Player {
                     } else if !self.shelf.error.is_empty()
                         && ui.button("Запустить через Spotify").clicked()
                     {
+                        self.sound.staged = None;
                         self.spotify_cmd(Cmd::Play(h.clone()))
                     }
                     ui.hyperlink_to("Spotify ↗", spotify::web(&h.uri));
@@ -251,7 +252,7 @@ impl Player {
             });
         });
         ui.separator();
-        if self.shelf.ask || self.busy {
+        if self.shelf.ask || self.busy && !self.sound.working {
             hint(ui, "Загрузка…")
         } else if !self.shelf.error.is_empty() {
             ui.label(&self.shelf.error);
@@ -271,7 +272,7 @@ impl Player {
                 let song = self.shelf.rows[i].clone();
                 ui.push_id(i, |ui| self.hit_row(ui, &song, ctx, Some(i)));
             }
-            if !self.busy
+            if (!self.busy || self.sound.working)
                 && self.shelf.offset.is_some()
                 && self.shelf.error.is_empty()
                 && ui.button("Загрузить ещё").clicked()

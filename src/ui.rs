@@ -476,7 +476,12 @@ mod tests {
         p.db.collection.items = p.results.clone();
         p.db.lists[0].items = p.results.clone();
         p.db.queue.push(b);
+        assert_eq!(p.view, View::Home);
+        assert!(p.sound.local);
         for v in [
+            View::Home,
+            View::Settings,
+            View::Shelf,
             View::Search,
             View::Collection,
             View::List(0),

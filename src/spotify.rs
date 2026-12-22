@@ -7,7 +7,7 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use serde::Deserialize;
-pub const NO_DEVICE: &str = "Spotify потерял подключение. Выберите компьютер в разделе «Звук».";
+pub const NO_DEVICE: &str = "Spotify потерял подключение. Выберите компьютер в настройках звука.";
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -280,7 +280,7 @@ impl Session {
                         Some("NO_ACTIVE_DEVICE"|"DEVICE_NOT_FOUND")=>NO_DEVICE,
                         Some("NOT_PLAYABLE"|"NON_PREMIUM"|"RESTRICTION_VIOLATED")=>"Spotify не разрешил воспроизведение этой записи.",
                         _ if url.path().starts_with("/v1/me/player") && error["error"]["message"].as_str().is_some_and(|m|m.to_lowercase().contains("device")) => NO_DEVICE,
-                        _=>"Spotify не нашёл запись или выход. Обновите список в разделе «Звук».",
+                        _=>"Spotify не нашёл запись или выход. Обновите список в настройках звука.",
                     }.into());
                 }
                 Err(ureq::Error::Status(403,_))=>return Err("Spotify отклонил запрос. Проверьте Premium, доступность трека, устройство и права входа.".into()),

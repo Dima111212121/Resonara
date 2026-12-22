@@ -130,3 +130,67 @@ pub fn command(cmd: &Cmd) -> Result<Value, String> {
         _ => return Err("Запись недоступна.".into()),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    // A real TCP/WebSocket connection with synthetic Soloist replies and no account.
+    #[test]
+    fn loopback_drains_initial_snapshot_handles_events_and_recovers_after_rejection() {
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let dir = std::env::temp_dir().join(format!("resonara-link-{}-{port}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("ws.port"), port.to_string()).unwrap();
+        let peer = std::thread::spawn(move || {
+            for n in 0..2 {
+                let (stream, _) = server.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                let mut socket = tungstenite::accept(stream).unwrap();
+                let send = |s: &mut WebSocket<TcpStream>, v: Value| {
+                    s.send(Message::text(v.to_string())).unwrap()
+                };
+                let recv = |s: &mut WebSocket<TcpStream>| {
+                    serde_json::from_str::<Value>(s.read().unwrap().to_text().unwrap()).unwrap()
+                };
+                send(&mut socket, json!({"type":"auth_state","logged_in":true}));
+                send(&mut socket, json!({"type":"playback_state","volume":83}));
+                if n == 0 {
+                    assert_eq!(
+                        recv(&mut socket),
+                        json!({"type":"command","command":"set_volume","volume":0})
+                    );
+                    send(
+                        &mut socket,
+                        json!({"type":"playback_changed","status":"playing"}),
+                    );
+                    send(
+                        &mut socket,
+                        json!({"type":"command_result","command":"set_volume"}),
+                    );
+                }
+                assert_eq!(recv(&mut socket)["command"], "get_state");
+                send(&mut socket, json!({"type":"playback_state","volume":n}));
+                if n == 0 {
+                    assert_eq!(recv(&mut socket)["command"], "seek");
+                    send(
+                        &mut socket,
+                        json!({"type":"error","message":"Command failed"}),
+                    );
+                }
+            }
+        });
+        let mut link = Link::default();
+        let mut call = |c| link.request(&dir, command(&c).unwrap());
+        call(Cmd::Volume(0)).unwrap();
+        assert_eq!(call(Cmd::State).unwrap()["volume"], 0);
+        assert!(call(Cmd::Seek(2400)).is_err());
+        assert_eq!(call(Cmd::State).unwrap()["volume"], 1);
+        peer.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

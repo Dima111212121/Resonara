@@ -137,7 +137,7 @@ impl Player {
             "Проверяю вход в Soloist…"
         }
         .into();
-        self.transport(ctx, false, move || {
+        self.transport(ctx, move || {
             let result = (if install {
                 crate::install::download()
             } else {
@@ -158,11 +158,11 @@ impl Player {
     fn transport(
         &mut self,
         ctx: &egui::Context,
-        quiet: bool,
+
         job: impl FnOnce() -> Result<Reply, String> + Send + 'static,
     ) {
         self.sound.working = true;
-        self.sound.quiet = quiet;
+
         // Connect and search share refresh tokens. Local audio is independent.
         if !self.sound.local {
             self.busy = true;
@@ -240,32 +240,28 @@ impl Player {
             if !local || context.is_some() {
                 self.busy = true;
             }
-            self.transport(
-                ctx,
-                matches!(cmd, Cmd::State | Cmd::Volume(_) | Cmd::Probe),
-                move || {
-                    let result = if local {
-                        e.lock()
-                            .map_err(|_| "Перезапустите плеер".to_string())
-                            .and_then(|mut e| {
-                                e.initial = initial;
-                                e.send(&path, &cmd, || match (session.as_mut(), context.as_ref()) {
-                                    (Some(s), Some(body)) => sound::local_context(s, body),
-                                    _ => false,
-                                })
+            self.transport(ctx, move || {
+                let result = if local {
+                    e.lock()
+                        .map_err(|_| "Перезапустите плеер".to_string())
+                        .and_then(|mut e| {
+                            e.initial = initial;
+                            e.send(&path, &cmd, || match (session.as_mut(), context.as_ref()) {
+                                (Some(s), Some(body)) => sound::local_context(s, body),
+                                _ => false,
                             })
-                    } else if let Some(s) = session.as_mut() {
-                        sound::connect(s, &cmd, &device, &name, context.as_ref())
-                    } else {
-                        Err("Войдите в Spotify".into())
-                    };
-                    Ok(Reply::Transport(Box::new(sound::Report {
-                        cmd: Some(cmd),
-                        result,
-                        session,
-                    })))
-                },
-            );
+                        })
+                } else if let Some(s) = session.as_mut() {
+                    sound::connect(s, &cmd, &device, &name, context.as_ref())
+                } else {
+                    Err("Войдите в Spotify".into())
+                };
+                Ok(Reply::Transport(Box::new(sound::Report {
+                    cmd: Some(cmd),
+                    result,
+                    session,
+                })))
+            });
             return;
         }
         if self.sound.pairing.is_some() {
@@ -833,6 +829,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut p = Player::new(None);
         p.finder.session = Some(session());
+        p.sound.local = false;
         p.db.collection.items = sample().items;
         p.view = View::Collection;
         let result = ctx.run(Default::default(), |c| p.do_action(Action::Play, 0, c));
@@ -849,6 +846,7 @@ mod tests {
     #[test]
     fn old_login_requires_upgrade_and_no_browser_auto_open() {
         let mut p = Player::new(None);
+        p.sound.local = false;
         p.finder.session = Some(spotify::Session::new("1".repeat(32), String::new()));
         p.spotify_cmd(Cmd::Play(sample().hits[1].clone()));
         assert!(!p.sound.dialog && p.sound.pending.is_empty() && !p.sound.status.is_empty());
@@ -873,13 +871,13 @@ mod tests {
         p.finder.suggest = true;
         p.sound.accept(
             Some(Cmd::Play(p.finder.page.hits[1].clone())),
-            Ok(sound::Output::State(Some(sound::Now {
+            Ok(sound::Output::State(Some(Box::new(sound::Now {
                 hit: p.finder.page.hits[1].clone(),
                 running: true,
                 volume: Some(46),
                 device: "PC".into(),
                 ..Default::default()
-            }))),
+            })))),
         );
         let c = egui::Context::default();
         style(&c);

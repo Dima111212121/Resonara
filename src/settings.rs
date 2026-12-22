@@ -79,6 +79,12 @@ impl Player {
     }
     fn select_output(&mut self, local: bool, id: &str, name: &str) {
         let playing = self.sound.now.as_ref().is_some_and(|n| n.running);
+        self.sound.resume_position = self
+            .sound
+            .now
+            .as_ref()
+            .filter(|_| self.sound.preview.is_none())
+            .map(|n| (n.hit.uri.clone(), self.sound.pos()));
         let h = self
             .sound
             .preview
@@ -94,6 +100,10 @@ impl Player {
             self.sound.key.zeroize()
         }
         self.sound.mode(local);
+        self.sound.now = None;
+        self.sound.list = None;
+        self.sound.native = None;
+        self.sound.cancel_wait();
         self.sound.name = name.into();
         self.sound.device = id.into();
         self.sound.staged = plan;
@@ -162,7 +172,11 @@ impl Player {
                 kind.into()
             };
             if output_row(ui, &d.name, &text, kind, selected) && idle {
-                choice = Some((d.id.clone(), d.name.clone()))
+                if selected && d.active && self.sound.now.is_some() {
+                    self.sound.dialog = false
+                } else {
+                    choice = Some((d.id.clone(), d.name.clone()))
+                }
             }
         }
         if let Some((id, name)) = choice {
@@ -250,14 +264,16 @@ impl Player {
             panel(SIDE,16).corner_radius(12.).show(ui,|ui|{
                 ui.set_min_width(ui.available_width());
                 let installed=self.sound.path.is_file();
+                let restore = !installed && soloist::configured_before();
                 if installed{
                     clipped(ui,&self.sound.path.to_string_lossy(),DIM);
                     ui.label(RichText::new("Если уже вводили ключ, оставьте поле пустым.").color(ACC));
-                }else{hint(ui,"Вставьте личный ключ. Плеер скачает официальный файл Windows x64 с сервера Spotify.")}
+                }else if restore {hint(ui,"Файл Soloist перемещён. Укажите новый путь или скачайте его заново. Если вход сохранён, ключ можно оставить пустым.")}
+                else{hint(ui,"Вставьте личный ключ. Плеер скачает официальный файл Windows x64 с сервера Spotify.")}
                 ui.horizontal_wrapped(|ui|{
                     ui.add(egui::TextEdit::singleline(&mut self.sound.key).password(true).hint_text("Ключ Soloist").desired_width(235.));
                     let idle=!self.sound.working&&!self.busy;
-                    if ui.add_enabled(idle&&(installed||!self.sound.key.trim().is_empty()),primary(if installed{"Запустить Soloist"}else{"Установить и запустить"})).clicked(){
+                    if ui.add_enabled(idle&&(installed||restore||!self.sound.key.trim().is_empty()),primary(if installed{"Запустить Soloist"}else{"Установить и запустить"})).clicked(){
                         if !self.sound.local{self.sound.mode(true)}
                         self.db.prefer_connect=false;self.save();self.start_engine(ctx)
                     }

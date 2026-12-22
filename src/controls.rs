@@ -192,9 +192,16 @@ fn display_level(raw: u8, curved: bool) -> u8 {
     if !curved || raw == 0 || raw >= 100 {
         return raw.min(100);
     }
-    (1..100u8)
+    // Several slider positions may quantize to the same hardware level.
+    let first = (1..100u8)
         .min_by_key(|x| output_level(*x, true).abs_diff(raw))
-        .unwrap_or(raw)
+        .unwrap_or(raw);
+    let nearest = output_level(first, true);
+    let last = (first..100)
+        .take_while(|x| output_level(*x, true) == nearest)
+        .last()
+        .unwrap_or(first);
+    first + (last - first) / 2
 }
 fn slider(ui: &mut Ui, rect: Rect, id: &str, label: &str, v: &mut u64, max: u64) -> (bool, bool) {
     let r = ui.interact(
@@ -692,5 +699,62 @@ mod tests {
         p.like(t);
         assert_eq!(p.db.lists.len(), 1);
         assert!(p.db.lists[0].items.is_empty());
+    }
+
+    #[test]
+    fn volume_reaches_silence_and_full_scale() {
+        for curved in [true, false] {
+            assert_eq!(output_level(0, curved), 0);
+            assert_eq!(output_level(100, curved), 100);
+            for x in 1..100 {
+                let y = output_level(x, curved);
+                assert!((1..100).contains(&y));
+                assert!(y >= output_level(x - 1, curved));
+                assert!(display_level(y, curved).abs_diff(x) <= 2);
+            }
+        }
+        assert!(output_level(30, true) > 30);
+    }
+    #[test]
+    fn slider_release_survives_changing_tooltip() {
+        let c = egui::Context::default();
+        let mut v = 60;
+        let mut commits = Vec::new();
+        let mut frame = |events| {
+            let _ = c.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (_, commit) = slider(
+                            ui,
+                            Rect::from_min_size(pos2(30., 20.), vec2(100., 30.)),
+                            "volume",
+                            &format!("Volume {v}"),
+                            &mut v,
+                            100,
+                        );
+                        if commit {
+                            commits.push(v)
+                        }
+                    });
+                },
+            );
+        };
+        let button = |x, pressed| egui::Event::PointerButton {
+            pos: pos2(x, 33.),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let move_to = |x| egui::Event::PointerMoved(pos2(x, 33.));
+        frame(vec![]);
+        frame(vec![move_to(92.), button(92., true)]);
+        frame(vec![move_to(70.)]);
+        frame(vec![move_to(45.)]);
+        frame(vec![move_to(30.), button(30., false)]);
+        assert_eq!(commits, vec![0]);
     }
 }

@@ -578,7 +578,7 @@ impl Player {
                 }
                 Ok(Reply::Transport(report)) => {
                     self.sound.working = false;
-                    self.sound.quiet = false;
+
                     let sound::Report {
                         session,
                         cmd,

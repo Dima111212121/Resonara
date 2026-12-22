@@ -30,6 +30,7 @@ pub struct Now {
     pub hit: Hit,
     pub running: bool,
     pub position: u64,
+    pub context: String,
     pub volume: Option<u8>,
     pub device: String,
     pub id: String,
@@ -45,10 +46,12 @@ pub struct Device {
     pub kind: String,
 }
 pub enum Output {
+    Away,
+    Waiting,
     Sent,
     Level(u8),
     Devices(Vec<Device>),
-    State(Option<Now>),
+    State(Option<Box<Now>>),
     Linked(PathBuf),
     Pairing(PathBuf),
 }
@@ -64,8 +67,9 @@ pub struct Sound {
     pub list: Option<crate::sequence::Sequence>,
     pub staged: Option<crate::sequence::Sequence>,
     pub syncing: bool,
+    failures: u8,
     pub native: Option<Hit>,
-    pub quiet: bool,
+    pub resume_position: Option<(String, u64)>,
     pub requested: Option<u8>,
     pub last_slide: Option<Instant>,
     pub linear: bool,
@@ -99,9 +103,9 @@ impl Drop for Sound {
 impl Sound {
     pub fn new() -> Self {
         let mut s = Self::default();
+        // An explicit Connect target belongs to this session only.
+        s.local = true;
         if !cfg!(test) {
-            // An explicit Connect target belongs to this session only.
-            s.local = true;
             if let Some(path) = crate::soloist::saved() {
                 s.path = path
             }
@@ -125,6 +129,8 @@ impl Sound {
             .unwrap_or(0)
     }
     pub fn cancel_wait(&mut self) {
+        self.failures = 0;
+        self.syncing = false;
         self.requested = None;
         self.gain = None;
         self.resume_after_pair = false;
@@ -144,6 +150,8 @@ impl Sound {
         self.seek = None;
         self.gain = None;
         self.native = None;
+        self.name.clear();
+        self.device.clear();
         self.queue.clear();
         self.local = local;
     }
@@ -207,6 +215,10 @@ impl Sound {
         }
     }
     pub fn add(&mut self, cmd: Cmd) {
+        if matches!(cmd, Cmd::Seek(_)) {
+            self.pending
+                .retain(|c| !matches!(c, Cmd::Seek(_) | Cmd::State));
+        }
         if let Cmd::Volume(v) = cmd {
             self.requested = Some(v);
             self.pending
@@ -214,7 +226,14 @@ impl Sound {
             self.pending.push_front(cmd);
             return;
         }
-        if matches!(cmd, Cmd::Play(_)) {
+        if let Cmd::Play(h) = &cmd {
+            if self
+                .resume_position
+                .as_ref()
+                .is_some_and(|(uri, _)| *uri != h.uri)
+            {
+                self.resume_position = None
+            }
             self.pending.retain(|c| matches!(c, Cmd::Volume(_)));
             self.seek = None;
             self.gain = None;
@@ -250,6 +269,9 @@ impl Sound {
         if !matches!(cmd, Some(Cmd::State | Cmd::Devices)) {
             self.status.clear();
         }
+        if result.is_ok() && matches!(cmd, Some(Cmd::Play(_) | Cmd::State)) {
+            self.failures = 0
+        }
         let mut refresh = false;
         match result {
             Err(e) => {
@@ -263,8 +285,31 @@ impl Sound {
                 if !newer {
                     self.resume_after_pair = false;
                     self.pairing = None;
+                    if play
+                        && !self.local
+                        && self.device.is_empty()
+                        && e == NO_PC
+                        && self.path.is_file()
+                    {
+                        self.local = true;
+                        if let Some(h) = self.preview.clone() {
+                            self.add(Cmd::Play(h));
+                            return;
+                        }
+                    }
                     self.status = e;
+                    if matches!(cmd, Some(Cmd::State)) {
+                        self.failures = self.failures.saturating_add(1);
+                        if self.failures >= 3 {
+                            self.now = None;
+                            self.list = None;
+                            self.poll_at = None;
+                            self.syncing = false;
+                            return;
+                        }
+                    }
                     if play {
+                        self.resume_position = None;
                         self.staged = None;
                     }
                     if self.now.is_some() || play || matches!(cmd, Some(Cmd::State)) {
@@ -283,6 +328,19 @@ impl Sound {
                     if !matches!(cmd, Some(Cmd::State)) {
                         self.pending.retain(|c| matches!(c, Cmd::Volume(_)))
                     }
+                }
+            }
+            Ok(Output::Waiting) => self.poll_at = Some(Instant::now() + Duration::from_millis(350)),
+            Ok(Output::Away) => {
+                self.now = None;
+                self.list = None;
+                self.native = None;
+                self.poll_at = None;
+                self.syncing = false;
+                if !newer {
+                    self.status =
+                        "Сейчас звук на другом устройстве. Выберите песню, чтобы слушать здесь."
+                            .into();
                 }
             }
             Ok(Output::Pairing(path)) => {
@@ -360,13 +418,14 @@ impl Sound {
                 }
                 refresh = self.now.is_some() || !self.queue.is_empty()
             }
-            Ok(Output::State(mut now)) => {
-                if self.syncing && now.as_ref().is_some_and(|n| n.running) {
+            Ok(Output::State(snapshot)) => {
+                let mut now = snapshot.map(|n| *n);
+                if self.syncing && !newer && now.as_ref().is_some_and(|n| n.running) {
                     self.status.clear();
                     self.preview = None
                 }
                 self.syncing = false;
-                if !play && !newer && self.boundary(now.as_ref()) {
+                if matches!(cmd, Some(Cmd::State)) && !newer && self.boundary(now.as_ref()) {
                     return;
                 }
                 if play && !newer && now.is_some() {
@@ -378,6 +437,13 @@ impl Sound {
                         .staged
                         .take()
                         .filter(|s| now.as_ref().is_some_and(|n| n.hit.uri == s.current().uri));
+                }
+                if let Some(n) = &now {
+                    if !n.context.is_empty()
+                        && self.native.as_ref().is_some_and(|s| s.uri != n.context)
+                    {
+                        self.native = None;
+                    }
                 }
                 if let (Some(n), Some(l)) = (&now, &mut self.list) {
                     if !l.follow(&n.hit.uri) {
@@ -426,6 +492,13 @@ impl Sound {
                 }
                 if play && !newer && now.is_some() {
                     self.preview = None;
+                    if let Some((uri, pos)) = self.resume_position.take() {
+                        if now.as_ref().is_some_and(|n| {
+                            n.hit.uri == uri && pos > 1000 && pos + 1000 < n.hit.ms
+                        }) {
+                            self.add(Cmd::Seek(pos));
+                        }
+                    }
                     self.queue.clear();
                     self.dialog = false;
                     zeroize::Zeroize::zeroize(&mut self.key);
@@ -591,6 +664,7 @@ impl Api for Session {
         Ok(self.request(method, url, body)?.unwrap_or_default())
     }
 }
+const NO_PC: &str = "В настройках звука выберите устройство или подключите Soloist.";
 fn choose(list: &[Device], id: &str, name: &str) -> Result<Device, String> {
     if !id.is_empty() {
         if let Some(d) = list.iter().find(|d| d.id == id) {
@@ -615,7 +689,7 @@ fn choose(list: &[Device], id: &str, name: &str) -> Result<Device, String> {
             return Ok(d.clone());
         }
     }
-    Err("Нет активного ПК. В настройках звука выберите устройство или подключите Soloist.".into())
+    Err(NO_PC.into())
 }
 fn state(v: &Value, id: &str) -> Option<Now> {
     let d = &v["device"];
@@ -625,6 +699,7 @@ fn state(v: &Value, id: &str) -> Option<Now> {
     Some(Now {
         hit: spotify::hit(&v["item"], Kind::Track)?,
         running: v["is_playing"] == true,
+        context: spotify::clean(&v["context"]["uri"]),
         position: v["progress_ms"].as_u64().unwrap_or(0),
         volume: if d["supports_volume"] == false {
             None
@@ -713,7 +788,7 @@ fn play_with(
         let v = api.send(&Cmd::State, "")?;
         if let Some(n) = state(&v, &target.id) {
             if matches_request(h, &n, &v) {
-                return Ok(Output::State(Some(n)));
+                return Ok(Output::State(Some(Box::new(n))));
             }
         }
     }
@@ -732,7 +807,13 @@ pub fn connect(
     match cmd {
         Cmd::Devices => Ok(Output::Devices(session.devices()?)),
         Cmd::Play(h) => play_with(session, h, device, name, context),
-        Cmd::State => Ok(Output::State(state(&session.send(cmd, device)?, device))),
+        Cmd::State => {
+            let v = session.send(cmd, device)?;
+            if !device.is_empty() && v["device"]["id"].as_str().is_some_and(|id| id != device) {
+                return Ok(Output::Away);
+            }
+            Ok(Output::State(state(&v, device).map(Box::new)))
+        }
         Cmd::Volume(level) => {
             session.send(cmd, device)?;
             for wait in [100, 260, 480] {
@@ -911,5 +992,102 @@ mod tests {
         s.cancel_wait();
         s.accept(Some(Cmd::Probe), Ok(Output::Pairing(p)));
         assert!(s.pairing.is_none() && s.poll_at.is_none() && s.pending.is_empty());
+    }
+
+    fn selection() -> crate::sequence::Sequence {
+        let mut a = song();
+        a.by = "Linkin Park".into();
+        a.name = "Somewhere I Belong".into();
+        a.art = "album".into();
+        a.ms = 217000;
+        let mut b = a.clone();
+        b.uri = "spotify:track:2222222222222222222222".into();
+        b.name = "What I've Done".into();
+        crate::sequence::Sequence::new(
+            Hit {
+                name: "Linkin Park".into(),
+                ..Default::default()
+            },
+            vec![a, b],
+            0,
+        )
+        .unwrap()
+    }
+    fn started() -> Sound {
+        let mut s = Sound::default();
+        let h = s.stage(selection());
+        let now = Now {
+            hit: h.clone(),
+            running: true,
+            position: h.ms - 100,
+            ..Default::default()
+        };
+        s.accept(Some(Cmd::Play(h)), Ok(Output::State(Some(Box::new(now)))));
+        s
+    }
+    #[test]
+    fn natural_end_advances_once_and_away_never_reclaims_playback() {
+        let mut s = started();
+        s.accept(Some(Cmd::State), Ok(Output::State(None)));
+        assert!(matches!(s.pending.pop_front(),Some(Cmd::Play(h))if h.name=="What I've Done"));
+        assert!(s.pending.is_empty());
+        let mut s = started();
+        s.accept(Some(Cmd::State), Ok(Output::Away));
+        assert!(s.now.is_none() && s.pending.is_empty() && s.list.is_none());
+    }
+    #[test]
+    fn rejected_seek_recovers_and_missing_metadata_survives_only_same_recording() {
+        let mut s = started();
+        let mut snapshot = s.now.clone().unwrap();
+        snapshot.position = 15000;
+        snapshot.hit.by.clear();
+        snapshot.hit.art.clear();
+        s.accept(Some(Cmd::Seek(15000)), Err("rejected".into()));
+        assert!(s.poll_at.is_some());
+        s.accept(
+            Some(Cmd::State),
+            Ok(Output::State(Some(Box::new(snapshot.clone())))),
+        );
+        let n = s.now.as_ref().unwrap();
+        assert_eq!(n.hit.by, "Linkin Park");
+        assert_eq!(n.hit.art, "album");
+        assert!(s.status.is_empty());
+        snapshot.hit.uri = "spotify:track:3333333333333333333333".into();
+        snapshot.hit.name = "Other".into();
+        s.accept(
+            Some(Cmd::State),
+            Ok(Output::State(Some(Box::new(snapshot)))),
+        );
+        let n = s.now.as_ref().unwrap();
+        assert!(n.hit.art.is_empty() && n.hit.by.is_empty() && s.list.is_none());
+    }
+    #[test]
+    fn coalesces_bursts_and_never_confirms_mute_on_error() {
+        let mut s = started();
+        s.now.as_mut().unwrap().volume = Some(70);
+        for i in 0..70 {
+            s.add(Cmd::Seek(i as u64));
+            s.add(Cmd::Volume(i))
+        }
+        s.add(Cmd::Volume(0));
+        assert_eq!(s.pending.len(), 2);
+        let c = s.pending.pop_front();
+        assert!(matches!(c, Some(Cmd::Volume(0))));
+        s.accept(c, Err("no confirmation".into()));
+        assert!(s.requested.is_none());
+        assert_eq!(s.now.as_ref().unwrap().volume, Some(70));
+    }
+    #[test]
+    fn selected_playlist_uses_original_offset() {
+        let mut l = selection();
+        l.source.kind = Kind::Playlist;
+        l.source.uri = "spotify:playlist:abcdefghijklmnopqrstuv".into();
+        l.tracks[0].slot = Some(52);
+        assert_eq!(
+            context_body(&l).unwrap(),
+            json!({"context_uri":l.source.uri,"offset":{"position":52}})
+        );
+        l.set_shuffle(true);
+        assert!(context_body(&l).is_none());
     }
 }
