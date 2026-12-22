@@ -27,31 +27,78 @@ impl Player {
             e.stop()
         }
         soloist::forget();
-        self.sound = sound::Sound::default();
+        self.sound = sound::Sound::new();
     }
-    pub(super) fn start_spotify_list(&mut self, mut hits: Vec<Hit>) {
-        if hits.is_empty() {
-            return;
-        }
-        self.spotify_cmd(Cmd::Play(hits.remove(0)));
-        if matches!(self.sound.pending.front(), Some(Cmd::Play(_))) || self.sound.resume_after_pair
-        {
-            let n = hits.len();
-            for h in hits.into_iter().take(49) {
-                self.sound.add(Cmd::Queue(h))
-            }
-            if n > 49 {
-                self.msg = "Отправляю первые 50 треков Spotify.".into()
-            }
-        }
+    pub(super) fn start_spotify_list(&mut self, hits: Vec<Hit>) {
+        self.play_selection(hits, 0)
+    }
+    pub(super) fn play_selection(&mut self, hits: Vec<Hit>, index: usize) {
+        let name = match self.view {
+            View::List(i) => self.db.lists[i].name.clone(),
+            View::Collection => "Медиатека".into(),
+            View::Queue => "Очередь".into(),
+            _ => "Недавно слушали".into(),
+        };
+        self.run_list(
+            Hit {
+                name,
+                ..Default::default()
+            },
+            hits,
+            index,
+        )
     }
     pub(super) fn spotify_cmd(&mut self, cmd: Cmd) {
+        if self.sound.list.is_some() || self.sound.staged.is_some() {
+            match &cmd {
+                Cmd::Prev | Cmd::Next => {
+                    if let Some(h) = self.sound.step(matches!(cmd, Cmd::Prev), false) {
+                        self.spotify_cmd(Cmd::Play(h))
+                    } else if matches!(cmd, Cmd::Prev) {
+                        self.spotify_cmd(Cmd::Seek(0))
+                    } else {
+                        self.sound.status = "Это последний трек списка.".into()
+                    }
+                    return;
+                }
+                Cmd::Shuffle(on) => {
+                    for l in [&mut self.sound.list, &mut self.sound.staged]
+                        .into_iter()
+                        .flatten()
+                    {
+                        l.set_shuffle(*on)
+                    }
+                    return;
+                }
+                Cmd::Repeat(mode) => {
+                    for l in [&mut self.sound.list, &mut self.sound.staged]
+                        .into_iter()
+                        .flatten()
+                    {
+                        l.repeat = mode
+                    }
+                    return;
+                }
+                Cmd::Queue(h) => {
+                    for l in [&mut self.sound.list, &mut self.sound.staged]
+                        .into_iter()
+                        .flatten()
+                    {
+                        l.enqueue(h.clone())
+                    }
+                    self.msg = format!("В очереди  ·  {}", h.name);
+                    return;
+                }
+                _ => {}
+            }
+        }
         self.finder.suggest = false;
         if let Cmd::Play(h) = &cmd {
             if h.blocked {
                 self.msg = "Эта версия недоступна в Spotify".into();
                 return;
             }
+            self.msg.clear();
             self.sound.preview = Some(h.clone());
             if self.sound.pairing.is_some() {
                 self.sound.pending.retain(|c| matches!(c, Cmd::Probe));
@@ -72,6 +119,7 @@ impl Player {
         self.sound.add(cmd);
     }
     pub(super) fn start_engine(&mut self, ctx: &egui::Context) {
+        let initial = self.db.level;
         let e = self.sound.engine.clone();
         let path = self.sound.path.clone();
         let install = !path.is_file();
@@ -83,16 +131,16 @@ impl Player {
             "Проверяю вход в Soloist…"
         }
         .into();
-        self.load(ctx, move || {
+        self.transport(ctx, false, move || {
             let result = (if install {
                 crate::install::download()
             } else {
                 Ok(path)
             })
             .and_then(|path| {
-                e.lock()
-                    .map_err(|_| "Перезапустите плеер".to_string())?
-                    .launch(&path, key)
+                let mut engine = e.lock().map_err(|_| "Перезапустите плеер".to_string())?;
+                engine.initial = initial;
+                engine.launch(&path, key)
             });
             Ok(Reply::Transport(Box::new(sound::Report {
                 session: None,
@@ -101,8 +149,44 @@ impl Player {
             })))
         })
     }
+    fn transport(
+        &mut self,
+        ctx: &egui::Context,
+        quiet: bool,
+        job: impl FnOnce() -> Result<Reply, String> + Send + 'static,
+    ) {
+        self.sound.working = true;
+        self.sound.quiet = quiet;
+        // Connect and search share refresh tokens. Local audio is independent.
+        if !self.sound.local {
+            self.busy = true;
+        }
+        let tx = self.tx.clone();
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(job());
+            c.request_repaint()
+        });
+    }
     pub(super) fn tick_spotify(&mut self, ctx: &egui::Context) {
-        if self.busy {
+        if !self.busy {
+            if let Some(when) = self.finder.deadline {
+                let wait = when.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    self.finder.deadline = None;
+                    if self.view == View::Search
+                        && self.finder.source == Catalog::Spotify
+                        && self.finder.session.is_some()
+                        && !self.query.trim().is_empty()
+                    {
+                        self.search(ctx);
+                    }
+                } else {
+                    ctx.request_repaint_after(wait)
+                }
+            }
+        }
+        if self.sound.working || self.busy && !self.sound.local {
             return;
         }
         if self.sound.pairing.is_some() {
@@ -120,12 +204,18 @@ impl Player {
         if let Some(cmd) = dispatch.then(|| self.sound.pending.pop_front()).flatten() {
             if matches!(cmd, Cmd::Play(_) | Cmd::Resume) {
                 self.playing = None;
-                self.sound.status = "Запускаю Spotify…".into();
+                self.sound.status.clear();
             }
             let path = self.sound.path.clone();
             let e = self.sound.engine.clone();
             let local = self.sound.local;
-            let mut session = if local {
+            let initial = self.db.level;
+            let context = if matches!(cmd, Cmd::Play(_)) && !self.busy && self.can_control() {
+                self.sound.staged.as_ref().and_then(sound::context_body)
+            } else {
+                None
+            };
+            let mut session = if local && context.is_none() {
                 None
             } else {
                 self.finder.session.clone()
@@ -138,39 +228,36 @@ impl Player {
                     name.clone_from(&n.device)
                 }
             }
-            self.load(ctx, move || {
-                let result = if local {
-                    e.lock()
-                        .map_err(|_| "Перезапустите плеер".to_string())
-                        .and_then(|mut e| e.send(&path, &cmd))
-                } else if let Some(s) = session.as_mut() {
-                    sound::connect(s, &cmd, &device, &name)
-                } else {
-                    Err("Войдите в Spotify".into())
-                };
-                Ok(Reply::Transport(Box::new(sound::Report {
-                    cmd: Some(cmd),
-                    result,
-                    session,
-                })))
-            });
-            return;
-        }
-        if let Some(when) = self.finder.deadline {
-            let wait = when.saturating_duration_since(Instant::now());
-            if wait.is_zero() {
-                self.finder.deadline = None;
-                if self.view == View::Search
-                    && self.finder.source == Catalog::Spotify
-                    && self.finder.session.is_some()
-                    && !self.query.trim().is_empty()
-                {
-                    self.search(ctx);
-                    return;
-                }
-            } else {
-                ctx.request_repaint_after(wait)
+            if local && context.is_some() {
+                self.busy = true;
             }
+            self.transport(
+                ctx,
+                matches!(cmd, Cmd::State | Cmd::Volume(_) | Cmd::Probe),
+                move || {
+                    let result = if local {
+                        e.lock()
+                            .map_err(|_| "Перезапустите плеер".to_string())
+                            .and_then(|mut e| {
+                                e.initial = initial;
+                                e.send(&path, &cmd, || match (session.as_mut(), context.as_ref()) {
+                                    (Some(s), Some(body)) => sound::local_context(s, body),
+                                    _ => false,
+                                })
+                            })
+                    } else if let Some(s) = session.as_mut() {
+                        sound::connect(s, &cmd, &device, &name, context.as_ref())
+                    } else {
+                        Err("Войдите в Spotify".into())
+                    };
+                    Ok(Reply::Transport(Box::new(sound::Report {
+                        cmd: Some(cmd),
+                        result,
+                        session,
+                    })))
+                },
+            );
+            return;
         }
         if self.sound.pairing.is_some() {
             return;
@@ -187,6 +274,7 @@ impl Player {
         }
     }
     fn edited(&mut self, ctx: &egui::Context) {
+        self.artist_play = None;
         self.finder.page = Default::default();
         self.finder.cursor = None;
         self.finder.submitted.clear();
@@ -211,8 +299,10 @@ impl Player {
             self.finder.kind = Kind::All;
             self.finder.page = Default::default();
             self.search(ctx)
+        } else if matches!(h.kind, Kind::Playlist | Kind::Album) {
+            self.open_shelf(h, false)
         } else {
-            self.spotify_cmd(Cmd::Play(h))
+            self.from_search(h, None)
         }
     }
     pub(super) fn search_header(&mut self, ui: &mut Ui, ctx: &egui::Context) {
@@ -284,7 +374,7 @@ impl Player {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!self.busy, |ui| {
+            ui.add_enabled_ui(!self.busy || self.sound.working, |ui| {
                 if ui.selectable_label(spotify, "Spotify").clicked() && !spotify {
                     self.choose(Catalog::Spotify);
                     self.edited(ctx)
@@ -334,9 +424,7 @@ impl Player {
             {
                 self.toggle_devices()
             }
-            if self.busy {
-                ui.spinner();
-            }
+
             if self.finder.source == Catalog::Local {
                 ui.checkbox(&mut self.only_playable, "Только доступные");
             }
@@ -361,9 +449,9 @@ impl Player {
                 }
             }
             if self.finder.more
-                && !self.busy
                 && matches!(self.finder.kind, Kind::All | Kind::Track)
                 && ui.button("Ещё 10 треков").clicked()
+                && !self.busy
             {
                 self.finder.suggest = false;
                 self.spotify_page(ctx, self.finder.offset + 10)
@@ -492,7 +580,7 @@ impl Player {
                                 },
                             );
                             if ui.add_enabled(!h.blocked, primary("▶ Играть")).clicked() {
-                                self.spotify_cmd(Cmd::Play(h.clone()))
+                                self.from_search(h.clone(), None)
                             }
                         });
                     });
@@ -523,7 +611,7 @@ impl Player {
                             usize::MAX
                         },
                     ) {
-                        ui.push_id(&h.uri, |ui| self.hit_row(ui, h, ctx));
+                        ui.push_id(&h.uri, |ui| self.hit_row(ui, h, ctx, None));
                     }
                 }
                 if !any && filter != Kind::All {
@@ -531,8 +619,27 @@ impl Player {
                 }
             });
     }
-    fn hit_row(&mut self, ui: &mut Ui, h: &Hit, ctx: &egui::Context) {
-        let current = self.sound.now.as_ref().is_some_and(|n| n.hit.uri == h.uri);
+    pub(super) fn hit_row(
+        &mut self,
+        ui: &mut Ui,
+        h: &Hit,
+        ctx: &egui::Context,
+        index: Option<usize>,
+    ) {
+        let source = self
+            .sound
+            .active_source()
+            .is_some_and(|s| !s.uri.is_empty() && s.uri == h.uri);
+        let current = source
+            || self.sound.now.as_ref().is_some_and(|n| {
+                n.hit.uri == h.uri
+                    && index.is_none_or(|i| {
+                        self.sound
+                            .list
+                            .as_ref()
+                            .is_none_or(|l| l.source.uri != self.shelf.owner.uri || l.index() == i)
+                    })
+            });
         let color = if h.blocked {
             GREY
         } else if current {
@@ -550,10 +657,22 @@ impl Player {
                 })
                 .clicked()
             {
-                self.spotify_cmd(Cmd::Play(h.clone()))
+                self.from_search(h.clone(), index)
             }
+            let start = ui.next_widget_position();
             self.art.show(ui, h, 42.);
-            let space = if h.kind == Kind::Track { 238. } else { 95. };
+            if matches!(h.kind, Kind::Album | Kind::Playlist)
+                && ui
+                    .interact(
+                        egui::Rect::from_min_size(start, vec2(42., 42.)),
+                        ui.make_persistent_id("open"),
+                        egui::Sense::click(),
+                    )
+                    .clicked()
+            {
+                self.open_shelf(h.clone(), false)
+            }
+            let space = if h.kind == Kind::Track { 238. } else { 150. };
             ui.allocate_ui_with_layout(
                 vec2((ui.available_width() - space).max(80.), 44.),
                 Layout::top_down(Align::Min),
@@ -569,9 +688,17 @@ impl Player {
                         .clicked()
                         && !h.blocked
                     {
-                        self.pick(h.clone(), ctx)
+                        if let Some(i) = index {
+                            self.from_search(h.clone(), Some(i))
+                        } else {
+                            self.pick(h.clone(), ctx)
+                        }
                     }
-                    clipped(ui, &subtitle(h), DIM);
+                    if source {
+                        clipped(ui, "Сейчас играет", ACC)
+                    } else {
+                        clipped(ui, &subtitle(h), DIM)
+                    }
                 },
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -599,7 +726,11 @@ impl Player {
                     }
                     ui.hyperlink_to("Оригинал в Spotify ↗", spotify::web(&h.uri));
                 });
-                if h.blocked {
+                if matches!(h.kind, Kind::Playlist | Kind::Album) {
+                    if ui.small_button("Открыть").clicked() {
+                        self.open_shelf(h.clone(), false)
+                    }
+                } else if h.blocked {
                     hint(ui, "Недоступно")
                 } else if h.kind == Kind::Track {
                     if ui.button("+ В очередь").clicked() {
@@ -709,7 +840,7 @@ mod tests {
         assert!(matches!(p.sound.pending.front(),Some(Cmd::Play(h)) if h.name=="In the End"));
         p.do_action(Action::Enqueue, 0, &ctx);
         assert!(p.db.queue.is_empty());
-        assert!(matches!(p.sound.pending.back(), Some(Cmd::Queue(_))));
+        assert_eq!(p.sound.staged.as_ref().unwrap().upcoming().count(), 1);
     }
     #[test]
     fn old_login_requires_upgrade_and_no_browser_auto_open() {

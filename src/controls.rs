@@ -181,11 +181,27 @@ fn icon(ui: &mut Ui, c: Pos2, what: Icon, label: &str, on: bool, enabled: bool) 
     }
     enabled && res.clicked()
 }
-fn slider(ui: &mut Ui, rect: Rect, label: &str, v: &mut u64, max: u64) -> (bool, bool) {
+// A gentler low end on the local slider. The endpoints map only to themselves.
+fn output_level(level: u8, curved: bool) -> u8 {
+    if !curved || level == 0 || level >= 100 {
+        return level.min(100);
+    }
+    let x = u16::from(level);
+    (x + (x * (100 - x) + 75) / 150).min(99) as u8
+}
+fn display_level(raw: u8, curved: bool) -> u8 {
+    if !curved || raw == 0 || raw >= 100 {
+        return raw.min(100);
+    }
+    (1..100u8)
+        .min_by_key(|x| output_level(*x, true).abs_diff(raw))
+        .unwrap_or(raw)
+}
+fn slider(ui: &mut Ui, rect: Rect, id: &str, label: &str, v: &mut u64, max: u64) -> (bool, bool) {
     let r = ui.interact(
         rect,
-        ui.make_persistent_id(label),
-        if max > 0 {
+        ui.make_persistent_id(id),
+        if max > 0 && id != "position" {
             Sense::click_and_drag()
         } else {
             Sense::hover()
@@ -250,7 +266,7 @@ impl Player {
         let w = (r.width() * 0.415).clamp(320., 620.);
         let preview = self.sound.preview.clone();
         let now = self.sound.now.clone();
-        let chosen = preview.as_ref().or_else(|| now.as_ref().map(|n| &n.hit));
+        let chosen = now.as_ref().map(|n| &n.hit).or(preview.as_ref());
         let spotify = chosen.is_some();
         let track = if let Some(h) = chosen {
             (h.kind == Kind::Track).then(|| h.track())
@@ -303,6 +319,7 @@ impl Player {
         }
         ui.interact(text_rect, ui.id().with("playing"), Sense::hover())
             .on_hover_text(format!("{title}  ·  {sub}"));
+        let track_ms = track.as_ref().map_or(0, |t| t.ms);
         if let Some(t) = track {
             let liked = self
                 .favorite()
@@ -322,19 +339,23 @@ impl Player {
                 self.like(t)
             }
         }
-        let playing = preview.is_none()
-            && now
-                .as_ref()
-                .map(|n| n.running)
-                .unwrap_or_else(|| self.playing.as_ref().is_some_and(|p| !p.sink.is_paused()));
+        let playing = now
+            .as_ref()
+            .map(|n| n.running)
+            .unwrap_or_else(|| self.playing.as_ref().is_some_and(|p| !p.sink.is_paused()));
         if playing {
             ctx.request_repaint_after(Duration::from_millis(460))
         }
         let paired = self.sound.pairing.is_some();
         let can = spotify || self.db.paused_at.is_some() || !self.db.queue.is_empty();
-        let confirmed = now.is_some() && preview.is_none();
+        let confirmed = now.is_some();
         let key = |x| pos2(mid + x, r.top() + 20.);
-        let shuffle = now.as_ref().is_some_and(|n| n.shuffle);
+        let shuffle = self
+            .sound
+            .list
+            .as_ref()
+            .map(|l| l.shuffle)
+            .unwrap_or_else(|| now.as_ref().is_some_and(|n| n.shuffle));
         if icon(ui, key(-86.), Shuffle, "Перемешать", shuffle, confirmed) {
             self.spotify_cmd(Cmd::Shuffle(!shuffle))
         }
@@ -388,13 +409,23 @@ impl Player {
                 self.next(ctx)
             }
         }
-        let repeat = now.as_ref().map(|n| n.repeat.as_str()).unwrap_or("off");
+        let repeat = self
+            .sound
+            .list
+            .as_ref()
+            .map(|l| l.repeat)
+            .or_else(|| now.as_ref().map(|n| n.repeat.as_str()))
+            .unwrap_or("off");
         if spotify {
             if icon(
                 ui,
                 key(86.),
                 if repeat == "track" { One } else { Repeat },
-                "Повтор",
+                match repeat {
+                    "track" => "Повтор трека",
+                    "context" => "Повтор списка",
+                    _ => "Включить повтор списка",
+                },
                 matches!(repeat, "track" | "context"),
                 confirmed,
             ) {
@@ -408,24 +439,28 @@ impl Player {
             self.playing = None
         }
         let y = r.bottom() - 10.;
+        let (elapsed, duration) = self.playing.as_ref().map(|p| p.timing()).unwrap_or((0, 0));
         let mut value = if confirmed {
             self.sound.seek.unwrap_or_else(|| self.sound.pos())
         } else {
-            0
+            elapsed
         };
-        let total = chosen.map(|h| h.ms).unwrap_or(0);
+        let total = chosen
+            .map(|h| h.ms)
+            .unwrap_or_else(|| duration.max(track_ms));
         let rail = Rect::from_center_size(pos2(mid, y), vec2(w - 90., 20.));
         let (drag, commit) = slider(
             ui,
             rail,
+            if confirmed { "seek" } else { "position" },
             "Позиция",
             &mut value,
-            if confirmed { total } else { 0 },
+            total,
         );
-        if drag {
+        if drag && confirmed {
             self.sound.seek = Some(value)
         }
-        if commit {
+        if commit && confirmed {
             self.sound.seek = None;
             self.spotify_cmd(Cmd::Seek(value))
         }
@@ -437,7 +472,12 @@ impl Player {
                 if total > 0 {
                     timestamp(total)
                 } else {
-                    "–:––".into()
+                    if self.playing.is_some() {
+                        "Поток"
+                    } else {
+                        "—"
+                    }
+                    .into()
                 },
             ),
         ] {
@@ -480,47 +520,71 @@ impl Player {
         } else {
             Some((self.volume * 100.).round() as u8)
         };
-        let level = gain.unwrap_or(0);
+        let curved = spotify && self.sound.local && !self.sound.linear;
+        let actual = gain.unwrap_or(0);
+        let level = self.sound.requested.unwrap_or(actual);
+        // Unknown level (no device) isn't a mute confirmation.
+        let muted = gain == Some(0);
+        let tip = if gain.is_none() {
+            "Громкость доступна после подключения"
+        } else if level == 0 {
+            "Включить звук"
+        } else {
+            "Выключить звук"
+        };
         if icon(
             ui,
             at(vol - 20.),
-            if level == 0 { Muted } else { Volume },
-            if level == 0 {
-                "Включить звук"
-            } else {
-                "Выключить звук"
-            },
-            level == 0 && gain.is_some(),
+            if muted { Muted } else { Volume },
+            tip,
+            muted,
             gain.is_some(),
         ) {
+            self.sound.gain = None;
             if level > 0 {
                 self.sound.unmute = level;
                 self.volume_cmd(0, spotify)
             } else {
-                self.volume_cmd(
-                    if self.sound.unmute > 0 {
-                        self.sound.unmute
-                    } else {
-                        40
-                    },
-                    spotify,
-                )
+                let v = if self.sound.unmute > 0 {
+                    self.sound.unmute
+                } else {
+                    40
+                };
+                self.volume_cmd(v, spotify)
             }
         }
-        let mut v = self.sound.gain.unwrap_or(level) as u64;
+        let mut v = self
+            .sound
+            .gain
+            .unwrap_or_else(|| display_level(level, curved)) as u64;
+        let hint = if gain.is_none() {
+            "Устройство не сообщает громкость".into()
+        } else if curved {
+            format!("Громкость {v} %  ·  Soloist {actual} %")
+        } else {
+            format!("Громкость {v} %")
+        };
         let (drag, commit) = slider(
             ui,
             Rect::from_center_size(at(vol + width / 2.), vec2(width, 24.)),
-            &format!("Громкость · {v} %"),
+            "volume",
+            &hint,
             &mut v,
             if gain.is_some() { 100 } else { 0 },
         );
         if drag {
-            self.sound.gain = Some(v as u8)
-        }
-        if commit {
-            self.sound.gain = None;
-            self.volume_cmd(v as u8, spotify)
+            let raw = output_level(v as u8, curved);
+            self.sound.gain = (!commit).then_some(v as u8);
+            let ready = self
+                .sound
+                .last_slide
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(40));
+            if (commit || !spotify || self.sound.local && ready) && (raw != level || commit) {
+                self.sound.last_slide = Some(Instant::now());
+                self.volume_cmd(raw, spotify)
+            }
+        } else if !ui.input(|i| i.pointer.primary_down()) {
+            self.sound.gain = None
         }
         if icon(
             ui,
@@ -544,12 +608,7 @@ impl Player {
             )
             .show(ctx, |ui| {
                 self.strip(ui, ctx);
-                let muted = self
-                    .sound
-                    .now
-                    .as_ref()
-                    .is_some_and(|n| n.running && n.volume == Some(0));
-                if !self.sound.status.is_empty() || muted {
+                if !self.sound.status.is_empty() {
                     ui.horizontal(|ui| {
                         if ui.small_button("Звук").clicked() {
                             self.toggle_devices()
@@ -559,20 +618,14 @@ impl Player {
                                 self.sound.cancel_wait()
                             }
                         } else if self.sound.preview.is_some()
-                            && !self.busy
+                            && !self.sound.working
                             && ui.small_button("Повторить").clicked()
                         {
-                            self.toggle(ctx)
+                            if let Some(h) = self.sound.preview.clone() {
+                                self.spotify_cmd(Cmd::Play(h))
+                            }
                         }
-                        clipped(
-                            ui,
-                            if muted && self.sound.status.is_empty() {
-                                "На устройстве громкость 0 %. Нажмите на динамик."
-                            } else {
-                                &self.sound.status
-                            },
-                            ACC,
-                        )
+                        clipped(ui, &self.sound.status, ACC)
                     });
                 }
                 if !self.error.is_empty() {
@@ -583,7 +636,7 @@ impl Player {
                 }
             });
     }
-    fn can_control(&self) -> bool {
+    pub(super) fn can_control(&self) -> bool {
         self.finder.session.as_ref().is_some_and(|s| s.controls)
     }
     pub(super) fn toggle_devices(&mut self) {
@@ -631,6 +684,15 @@ impl Player {
         });
         if self.sound.local {
             let installed = self.sound.path.is_file();
+            if installed && self.sound.now.is_some() {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.sound.linear, "Шкала Spotify 1 к 1");
+                    hint(
+                        ui,
+                        "По умолчанию тихая часть шкалы приподнята. Переключение не меняет звук.",
+                    );
+                });
+            }
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.sound.key)
@@ -731,14 +793,15 @@ impl Player {
         egui::TopBottomPanel::bottom("devices")
             .frame(panel(SIDE, 12))
             .show(ctx, |ui| {
-                let idle =
-                    !self.busy && (self.sound.pending.is_empty() || self.sound.pairing.is_some());
+                let idle = !self.busy
+                    && !self.sound.working
+                    && (self.sound.pending.is_empty() || self.sound.pairing.is_some());
                 ui.add_enabled_ui(idle, |ui| self.device_settings(ui, ctx));
                 ui.horizontal(|ui| {
                     if ui.button("Свернуть").clicked() {
                         self.toggle_devices()
                     }
-                    if !idle {
+                    if !idle && !self.sound.quiet {
                         ui.spinner();
                     }
                     if let Some(h) = self

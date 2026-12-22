@@ -18,6 +18,12 @@ pub struct Track {
     pub title: String,
     pub artist: String,
     pub src: Source,
+    #[serde(default)]
+    pub ms: u64,
+    #[serde(default)]
+    pub art: String,
+    #[serde(default)]
+    pub blocked: bool,
 }
 
 pub const SERVICES: &[(&str, &str)] = &[
@@ -73,6 +79,9 @@ impl Track {
             title,
             artist: "".into(),
             src: Source::File(p),
+            ms: 0,
+            art: String::new(),
+            blocked: false,
         }
     }
     pub fn link(raw: &str, name: &str) -> Result<Self, String> {
@@ -99,6 +108,9 @@ impl Track {
             title,
             artist: u.host_str().unwrap_or_default().to_string(),
             src,
+            ms: 0,
+            art: String::new(),
+            blocked: false,
         })
     }
     pub fn label(&self) -> &'static str {
@@ -142,8 +154,28 @@ pub struct Library {
     pub queue: Vec<Track>,
     #[serde(default)]
     pub paused_at: Option<Track>,
+    #[serde(default)]
+    pub recent: Vec<Track>,
+    #[serde(default)]
+    pub linear: bool,
+    #[serde(default)]
+    pub prefer_connect: bool,
+    #[serde(default)]
+    pub level: Option<u8>,
 }
 impl Library {
+    pub fn remember(&mut self, t: Track) {
+        self.recent.retain(|prev| prev.src != t.src);
+        self.recent.insert(0, t);
+        self.recent.truncate(40);
+    }
+    pub fn start_idle(&mut self) {
+        if let Some(t) = self.paused_at.take() {
+            if self.recent.is_empty() && t.playable() {
+                self.remember(t)
+            }
+        }
+    }
     pub fn create(&mut self, s: &str) -> Result<usize, String> {
         let name = s.trim();
         if name.is_empty()

@@ -47,6 +47,9 @@ fn audius_track(r: &Value) -> Option<Track> {
         title: clean(&r["title"])?,
         artist: clean(&r["user"]["name"]).unwrap_or_default(),
         src: Source::Audius(id),
+        ms: r["duration"].as_u64().unwrap_or(0).saturating_mul(1000),
+        art: String::new(),
+        blocked: false,
     })
 }
 fn apple_track(r: &Value) -> Option<Track> {
@@ -58,6 +61,9 @@ fn apple_track(r: &Value) -> Option<Track> {
         title: clean(&r["trackName"])?,
         artist: clean(&r["artistName"])?,
         src: Source::Page(url.to_string()),
+        ms: r["trackTimeMillis"].as_u64().unwrap_or(0),
+        art: String::new(),
+        blocked: false,
     })
 }
 pub fn search(q: &str, apple: bool) -> Result<Vec<Track>, String> {

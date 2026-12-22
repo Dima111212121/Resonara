@@ -140,7 +140,7 @@ impl Player {
          hint(ui,"Управление из Resonara. Отключение удаляет локальный вход Web API.");
          let id=session.id.clone();
          if ui.add_enabled(!self.busy,primary("Обновить вход и разрешения")).clicked(){self.finder.id=id;self.login(ctx);}
-         if ui.add_enabled(!self.busy,Button::new("Отключить")).clicked(){
+         if ui.add_enabled(!self.busy && !self.sound.working,Button::new("Отключить")).clicked(){
             if spotify::Session::disconnect(){self.finder.session=None;self.reset_audio();self.choose(Catalog::Spotify);self.msg="Spotify отключён.".into()}
             else{self.msg="Не удалось удалить данные входа Windows.".into()}
          }
@@ -170,6 +170,7 @@ impl Player {
 
     pub(super) fn content(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().frame(panel(BASE,21)).show(ctx,|ui|{
+    if self.view==View::Shelf{self.shelf_page(ui,ctx);return}
     if self.view==View::Remote{self.sessions(ui,ctx);return}
     let title=match self.view{View::Search=>"Поиск музыки",View::Collection=>"Медиатека",View::List(n)=>&self.db.lists[n].name,View::Queue=>"Следующие треки",_=>""};
     header(ui,title);ui.add_space(5.);
@@ -270,6 +271,7 @@ impl Player {
     }
     fn view_id(&self) -> usize {
         match self.view {
+            View::Shelf => usize::MAX,
             View::Search => 0,
             View::Queue => 1,
             View::Collection => 2,

@@ -2,10 +2,10 @@ use crate::{
     catalog,
     library::{https, Source, Track},
 };
-use rodio::{buffer::SamplesBuffer, OutputStream, Sink};
+use rodio::{buffer::SamplesBuffer, OutputStream, Sink, Source as AudioSource};
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -41,6 +41,7 @@ fn open(t: &Track) -> Result<Input, String> {
 }
 
 struct Block {
+    total: u64,
     rate: u32,
     channels: u16,
     samples: Vec<f32>,
@@ -53,10 +54,22 @@ fn decode(input: Input, mut consume: impl FnMut(Block) -> bool) -> Result<(), St
         .format;
     let track = fmt.default_track().ok_or("Нет звуковой дорожки")?;
     let id = track.id;
+    let cp = &track.codec_params;
+    let total = cp
+        .n_frames
+        .zip(cp.time_base)
+        .map(|(n, t)| {
+            let time = t.calc_time(n);
+            time.seconds
+                .saturating_mul(1000)
+                .saturating_add((time.frac * 1000.) as u64)
+        })
+        .unwrap_or(0);
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &Default::default())
         .map_err(|_| "Кодек не поддерживается")?;
     let mut block = Block {
+        total,
         rate: 0,
         channels: 0,
         samples: vec![],
@@ -97,6 +110,7 @@ fn decode(input: Input, mut consume: impl FnMut(Block) -> bool) -> Result<(), St
         if block.samples.len() >= (block.rate as usize * channels as usize) / 3 {
             started = true;
             if !consume(Block {
+                total,
                 rate: block.rate,
                 channels,
                 samples: std::mem::take(&mut block.samples),
@@ -118,9 +132,18 @@ pub struct Playback {
     stop: Arc<AtomicBool>,
     done: mpsc::Receiver<Result<(), String>>,
     ended: bool,
+    pub recorded: bool,
+    position: Arc<AtomicU64>,
+    total: Arc<AtomicU64>,
     _device: OutputStream,
 }
 impl Playback {
+    pub fn timing(&self) -> (u64, u64) {
+        (
+            self.position.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+        )
+    }
     pub fn start(t: Track, volume: f32, ctx: eframe::egui::Context) -> Result<Self, String> {
         let (device, handle) =
             OutputStream::try_default().map_err(|_| "Не найдено устройство вывода звука")?;
@@ -130,8 +153,13 @@ impl Playback {
         let (tx, done) = mpsc::channel();
         let out = sink.clone();
         let flag = stop.clone();
+        let position = Arc::new(AtomicU64::new(0));
+        let total = Arc::new(AtomicU64::new(t.ms));
+        let clock = position.clone();
+        let length = total.clone();
         thread::spawn(move || {
             let mut first = true;
+            let mut offset = Duration::ZERO;
             let result = open(&t).and_then(|input| {
                 decode(input, |block| {
                     // Limit the queue to about two seconds. Never do network I/O inside the audio callback.
@@ -141,10 +169,21 @@ impl Playback {
                     if flag.load(Ordering::Relaxed) {
                         return false;
                     }
-                    out.append(SamplesBuffer::new(
-                        block.channels,
-                        block.rate,
-                        block.samples,
+                    if first && block.total > 0 {
+                        length.store(block.total, Ordering::Relaxed)
+                    }
+                    let samples = SamplesBuffer::new(block.channels, block.rate, block.samples);
+                    let start = offset;
+                    offset += samples.total_duration().unwrap_or_default();
+                    let clock = clock.clone();
+                    out.append(samples.track_position().periodic_access(
+                        Duration::from_millis(50),
+                        move |buf| {
+                            clock.store(
+                                (start + buf.get_pos()).as_millis() as u64,
+                                Ordering::Relaxed,
+                            )
+                        },
                     ));
                     if first {
                         ctx.request_repaint();
@@ -153,6 +192,9 @@ impl Playback {
                     true
                 })
             });
+            if length.load(Ordering::Relaxed) == 0 && result.is_ok() {
+                length.store(offset.as_millis() as u64, Ordering::Relaxed)
+            }
             let _ = tx.send(result);
             ctx.request_repaint()
         });
@@ -161,6 +203,9 @@ impl Playback {
             stop,
             done,
             ended: false,
+            recorded: false,
+            total,
+            position,
             _device: device,
         })
     }

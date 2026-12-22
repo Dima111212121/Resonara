@@ -1,14 +1,17 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod audio;
+mod browse;
 mod catalog;
 mod controls;
 mod covers;
 mod discovery;
 mod install;
 mod library;
+mod link;
 #[cfg(windows)]
 mod publisher;
 mod remote;
+mod sequence;
 mod soloist;
 mod sound;
 mod spotify;
@@ -26,6 +29,7 @@ use std::{path::PathBuf, sync::mpsc, time::Duration};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
+    Shelf,
     Search,
     Collection,
     Queue,
@@ -57,6 +61,7 @@ struct Search {
     offset: usize,
 }
 enum Reply {
+    Batch(Box<browse::Batch>),
     Login(spotify::Session),
     Spotify(
         spotify::Session,
@@ -81,6 +86,8 @@ enum Action {
 }
 
 struct Player {
+    shelf: browse::Shelf,
+    artist_play: Option<Hit>,
     db: Library,
     path: Option<PathBuf>,
     view: View,
@@ -124,21 +131,29 @@ impl Player {
             .ok_or("Папка профиля недоступна".to_string())
             .and_then(|p| Library::load(p));
         let mut error = String::new();
-        let db = loaded.unwrap_or_else(|e| {
+        let mut db = loaded.unwrap_or_else(|e| {
             error = format!("Запись отключена, файл коллекции сохранён без изменений. {e}");
             path = None;
             Library::default()
         });
+        db.start_idle();
+        let mut sound = sound::Sound::new();
+        if db.prefer_connect {
+            sound.local = false;
+        }
+        sound.linear = db.linear;
         let (tx, rx) = mpsc::channel();
         Self {
             db,
             path,
             view: View::Search,
+            shelf: Default::default(),
+            artist_play: None,
             msg: String::new(),
             error,
             query: String::new(),
             updater: updates::Manager::default(),
-            sound: sound::Sound::new(),
+            sound,
             art: Default::default(),
             finder: Search {
                 id: spotify::configured_id(),
@@ -177,6 +192,8 @@ impl Player {
     fn switch(&mut self, v: View) {
         self.finder.suggest = false;
         self.finder.deadline = None;
+        self.artist_play = None;
+        self.shelf.autoplay = false;
         self.view = v;
         self.filter.clear();
         self.msg.clear()
@@ -187,7 +204,7 @@ impl Player {
             View::Collection => &self.db.collection.items,
             View::Queue => &self.db.queue,
             View::List(i) => &self.db.lists[i].items,
-            View::Remote => &[],
+            View::Remote | View::Shelf => &[],
         }
     }
     fn load(
@@ -223,6 +240,13 @@ impl Player {
         self.msg.clear()
     }
     fn login(&mut self, ctx: &egui::Context) {
+        self.sign_in(ctx, false)
+    }
+    fn login_lists(&mut self, ctx: &egui::Context) {
+        self.finder.settings = true;
+        self.sign_in(ctx, true)
+    }
+    fn sign_in(&mut self, ctx: &egui::Context, lists: bool) {
         let id = self.finder.id.trim().to_string();
         if !spotify::valid_id(&id) {
             self.msg = "Проверьте Client ID. Нужно 32 символа.".into();
@@ -230,7 +254,9 @@ impl Player {
         }
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.finder.cancel = Some(cancel.clone());
-        self.load(ctx, move || spotify::login(id, cancel).map(Reply::Login))
+        self.load(ctx, move || {
+            spotify::login(id, cancel, lists).map(Reply::Login)
+        })
     }
     fn search(&mut self, ctx: &egui::Context) {
         let q = self.query.trim().to_string();
@@ -320,7 +346,17 @@ impl Player {
     }
     fn play(&mut self, t: Track, ctx: &egui::Context) {
         if let Some(hit) = Hit::from_track(&t) {
-            self.spotify_cmd(Cmd::Play(hit));
+            let hits: Vec<_> = self
+                .items()
+                .iter()
+                .filter(|t| t.matches(&self.filter))
+                .filter_map(Hit::from_track)
+                .collect();
+            if let Some(i) = hits.iter().position(|h| h.uri == hit.uri) {
+                self.play_selection(hits, i)
+            } else {
+                self.play_selection(vec![hit], 0)
+            }
             return;
         }
         if self.sound.now.as_ref().is_some_and(|n| n.running) {
@@ -328,6 +364,9 @@ impl Player {
             return;
         }
         self.sound.now = None;
+        self.sound.list = None;
+        self.sound.staged = None;
+        self.sound.native = None;
         self.sound.cancel_wait();
         self.sound.preview = None;
         self.playing = None;
@@ -382,12 +421,12 @@ impl Player {
             self.sound.cancel_wait();
             return;
         }
-        if let Some(h) = self.sound.preview.clone() {
-            self.spotify_cmd(Cmd::Play(h));
-            return;
-        }
         if let Some(n) = &self.sound.now {
             self.spotify_cmd(if n.running { Cmd::Pause } else { Cmd::Resume });
+            return;
+        }
+        if let Some(h) = self.sound.preview.clone() {
+            self.spotify_cmd(Cmd::Play(h));
             return;
         }
         if let Some(p) = &self.playing {
@@ -486,21 +525,30 @@ impl Player {
     }
     fn poll(&mut self, ctx: &egui::Context) {
         self.remote.poll();
-        if let Ok(r) = self.rx.try_recv() {
-            self.busy = false;
-            let cancelled = self
-                .finder
-                .cancel
-                .take()
-                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        while let Ok(r) = self.rx.try_recv() {
+            let transport = matches!(r, Ok(Reply::Transport(_)));
+            if !transport || !self.sound.local {
+                self.busy = false;
+            }
+            let cancelled = !transport
+                && self
+                    .finder
+                    .cancel
+                    .take()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
             match r {
                 _ if cancelled => self.msg = "Вход отменён.".to_owned(),
+                Ok(Reply::Batch(b)) => self.accept_batch(*b),
                 Ok(Reply::Login(session)) => {
                     let saved = session.remember();
                     self.finder.id = session.id.clone();
                     self.finder.session = Some(session);
                     self.finder.settings = false;
                     self.sound.status.clear();
+                    if self.view == View::Shelf {
+                        self.shelf.ask = true;
+                        continue;
+                    }
                     self.choose(Catalog::Spotify);
                     if self.sound.preview.is_some() && !self.sound.local {
                         self.sound.status = "Нажмите ▶ для запуска выбранной записи.".into();
@@ -515,16 +563,43 @@ impl Player {
                     }
                 }
                 Ok(Reply::Transport(report)) => {
+                    self.sound.working = false;
+                    self.sound.quiet = false;
                     let sound::Report {
                         session,
                         cmd,
                         result,
                     } = *report;
                     if let Some(session) = session {
+                        self.busy = false;
                         let _ = session.remember();
                         self.finder.session = Some(session);
                     }
+                    let old = self.sound.now.as_ref().map(|n| n.hit.uri.clone());
+                    let play = matches!(cmd, Some(Cmd::Play(_)));
+                    let heard = matches!(&result,Ok(sound::Output::State(Some(n))) if n.running&&(play||Some(&n.hit.uri)!=old.as_ref()));
+                    let level = match &result {
+                        Ok(sound::Output::Level(v)) if self.sound.local => Some(*v),
+                        _ => None,
+                    };
                     self.sound.accept(cmd, result);
+                    if heard && self.sound.preview.is_none() {
+                        if let Some(n) = self
+                            .sound
+                            .now
+                            .as_ref()
+                            .filter(|n| n.running && !n.hit.name.is_empty())
+                        {
+                            self.db.remember(n.hit.track());
+                            self.save();
+                        }
+                    }
+                    if let Some(level) = level {
+                        if self.sound.requested.is_none() && self.sound.gain.is_none() {
+                            self.db.level = Some(level);
+                            self.save()
+                        }
+                    }
                 }
                 Ok(Reply::Spotify(session, result, offset, q)) => {
                     let _ = session.remember();
@@ -540,6 +615,11 @@ impl Player {
                                     self.finder.page.append(*page)
                                 }
                                 self.results = self.finder.page.items.clone();
+                                if let Some(h) = self.artist_play.take() {
+                                    if h.name == q && self.view == View::Search {
+                                        self.from_search(h, None)
+                                    }
+                                }
                                 if self.finder.page.hits.is_empty()
                                     && self.finder.page.best.is_none()
                                 {
@@ -574,6 +654,18 @@ impl Player {
             }
         }
         if let Some(p) = &mut self.playing {
+            let (pos, total) = p.timing();
+            if !p.recorded && pos > 0 {
+                p.recorded = true;
+                if let Some(t) = &mut self.db.paused_at {
+                    t.ms = total;
+                    let t = t.clone();
+                    self.db.remember(t);
+                    self.save()
+                }
+            }
+        }
+        if let Some(p) = &mut self.playing {
             match p.poll() {
                 Ok(true) => self.next(ctx),
                 Err(e) => {
@@ -597,6 +689,7 @@ impl Player {
     fn show(&mut self, ctx: &egui::Context) {
         self.poll(ctx);
         self.art.poll(ctx);
+        self.shelf_tick(ctx);
         self.tick_spotify(ctx);
         if !ctx.wants_keyboard_input()
             && !self.updater.open
@@ -622,12 +715,17 @@ impl Player {
         self.sidebar(ctx);
         self.content(ctx);
         self.dialogs(ctx);
-        if !self.sound.pending.is_empty() && self.sound.pairing.is_none() && !self.busy {
+        if !self.sound.pending.is_empty()
+            && self.sound.pairing.is_none()
+            && !self.sound.working
+            && (!self.busy || self.sound.local)
+        {
             ctx.request_repaint()
         }
         self.updater.display(
             ctx,
             !self.busy
+                && !self.sound.working
                 && self.path.is_some()
                 && self.error.is_empty()
                 && !self.show_link

@@ -3,10 +3,11 @@ use super::{
     sound::{Cmd, Now, Output},
     spotify::{self, Hit, Kind},
 };
-use serde_json::Value;
+use crate::link;
+use serde_json::{json, Value};
 use std::{
     fs,
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -53,13 +54,6 @@ fn command(p: &Path) -> Command {
     c
 }
 fn wait(mut child: Child) -> Result<std::process::Output, String> {
-    // Drain command output concurrently so a full Windows pipe cannot stall ctl.
-    let pump = child.stdout.take().map(|pipe| {
-        thread::spawn(move || {
-            let mut data = Vec::new();
-            pipe.take(1024 * 1024).read_to_end(&mut data).map(|_| data)
-        })
-    });
     let limit = Instant::now() + Duration::from_secs(12);
     while child.try_wait().map_err(|e| e.to_string())?.is_none() {
         if Instant::now() > limit {
@@ -69,18 +63,13 @@ fn wait(mut child: Child) -> Result<std::process::Output, String> {
         }
         thread::sleep(Duration::from_millis(35));
     }
-    let mut output = child.wait_with_output().map_err(|e| e.to_string())?;
-    if let Some(pump) = pump {
-        output.stdout = pump
-            .join()
-            .map_err(|_| "Сбой чтения Soloist")?
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(output)
+    child.wait_with_output().map_err(|e| e.to_string())
 }
 #[derive(Default)]
 pub struct Engine {
+    pub initial: Option<u8>,
     child: Option<Child>,
+    link: link::Link,
     path: PathBuf,
 }
 impl Drop for Engine {
@@ -90,6 +79,7 @@ impl Drop for Engine {
 }
 impl Engine {
     pub fn stop(&mut self) {
+        self.link = Default::default();
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -133,6 +123,12 @@ impl Engine {
             ])
             .arg("--data-dir")
             .arg(&dir)
+            .args(
+                self.initial
+                    .map(|v| ["--initial-volume".to_owned(), v.min(100).to_string()])
+                    .into_iter()
+                    .flatten(),
+            )
             .spawn()
             .map_err(|e| e.to_string())?;
         self.child = Some(c);
@@ -151,44 +147,37 @@ impl Engine {
                 .as_mut()
                 .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
     }
-    fn ctl(&self, args: &[&str]) -> Result<std::process::Output, String> {
-        wait(
-            command(&self.path)
-                .args(["ctl", "--data-dir"])
-                .arg(folder()?)
-                .args(args)
-                .stdout(Stdio::piped())
-                .spawn()
-                .map_err(|e| e.to_string())?,
-        )
+    fn request(&mut self, v: Value) -> Result<Value, String> {
+        self.link.request(&folder()?, v)
+    }
+    fn auth(&mut self) -> Result<Value, String> {
+        self.request(json!({"command":"get_auth_state"}))
     }
     fn linked(&mut self, path: &Path) -> Result<Output, String> {
-        for ms in [0, 150, 300, 600, 900, 1100] {
+        for ms in [0, 100, 200, 350, 550, 900, 1300] {
             thread::sleep(Duration::from_millis(ms));
             if !self.alive(path) {
                 return Err("Soloist завершился. Проверьте ключ, версию и выход Windows.".into());
             }
-            let status = self.ctl(&["status"])?;
-            if !status.status.success() {
-                continue;
-            }
-            match login(&status.stdout) {
-                Some(false) => return Ok(Output::Pairing(path.into())),
-                Some(true) => return Ok(Output::Linked(path.into())),
-                None => continue,
+            if let Ok(v) = self.auth() {
+                match v["logged_in"].as_bool() {
+                    Some(true) => return Ok(Output::Linked(path.to_owned())),
+                    Some(false) => return Ok(Output::Pairing(path.to_owned())),
+                    None => {}
+                }
             }
         }
-        Err("Soloist не подтвердил вход. Проверьте версию движка и повторите запуск.".into())
+        Err("Soloist не подтвердил вход. Повторите запуск в разделе «Звук».".into())
     }
-    fn snapshot(&self) -> Result<Value, String> {
-        let out = self.ctl(&["now", "--json"])?;
-        if !out.status.success() {
-            return Err("Нет ответа Soloist. Проверьте подключение в разделе «Звук».".into());
-        }
-        serde_json::from_slice(&out.stdout)
-            .map_err(|_| "Не удалось прочитать состояние Soloist.".into())
+    fn snapshot(&mut self) -> Result<Value, String> {
+        self.request(link::command(&Cmd::State)?)
     }
-    pub fn send(&mut self, path: &Path, cmd: &Cmd) -> Result<Output, String> {
+    pub fn send(
+        &mut self,
+        path: &Path,
+        cmd: &Cmd,
+        context: impl FnOnce() -> bool,
+    ) -> Result<Output, String> {
         if !self.alive(path) {
             let outcome = self.launch(path, Zeroizing::new(String::new()))?;
             if matches!(outcome, Output::Pairing(_)) {
@@ -201,22 +190,38 @@ impl Engine {
         if matches!(cmd, Cmd::State) {
             return Ok(Output::State(read_state(&self.snapshot()?)));
         }
-        let args = arguments(cmd)?;
-        if matches!(cmd, Cmd::Play(_) | Cmd::Resume) {
-            let ready = self.linked(path)?;
-            if matches!(ready, Output::Pairing(_)) {
-                return Ok(ready);
-            }
-            if self.snapshot()?["is_active"] != true {
-                if !self.ctl(&["activate"])?.status.success() {
-                    return Err(
-                        "Soloist не смог включить выход. В Spotify на ПК выберите Resonara.".into(),
-                    );
+        if let Cmd::Repeat(mode) = cmd {
+            // Soloist exposes two separate switches, including when turning repeat off.
+            for (name, value) in [
+                ("set_repeat_track", "track"),
+                ("set_repeat_context", "context"),
+            ] {
+                if *mode != value {
+                    self.request(json!({"command":name,"enabled":false}))?;
                 }
+            }
+            if *mode != "off" {
+                let name = if *mode == "track" {
+                    "set_repeat_track"
+                } else {
+                    "set_repeat_context"
+                };
+                self.request(json!({"command":name,"enabled":true}))?;
+            }
+            return Ok(Output::Sent);
+        }
+        let request = link::command(cmd)?;
+        if matches!(cmd, Cmd::Play(_) | Cmd::Resume) {
+            let auth = self.auth()?;
+            if auth["logged_in"] != true {
+                return Ok(Output::Pairing(path.into()));
+            }
+            if auth["is_active"] != true {
+                self.request(json!({"command":"activate"}))?;
                 let mut active = false;
-                for ms in [100, 250, 500, 900, 1300] {
+                for ms in [40, 100, 220, 400, 900, 1300] {
                     thread::sleep(Duration::from_millis(ms));
-                    if self.snapshot()?["is_active"] == true {
+                    if self.auth()?["is_active"] == true {
                         active = true;
                         break;
                     }
@@ -226,32 +231,30 @@ impl Engine {
                 }
             }
         }
-        let out = self.ctl(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
-        if !out.status.success() {
+        if !matches!(cmd, Cmd::Play(_)) || !context() {
+            self.request(request)?;
+        }
+        if let Cmd::Volume(goal) = cmd {
+            for ms in [0, 25, 70, 160, 300] {
+                thread::sleep(Duration::from_millis(ms));
+                let v = self.snapshot()?;
+                if v["is_active"] != true {
+                    return Err("Выход изменился. Проверьте устройство в «Звук».".into());
+                }
+                if v["volume"].as_u64() == Some(*goal as u64) {
+                    return Ok(Output::Level(*goal));
+                }
+            }
             return Err(
-                "Soloist отклонил команду. Проверьте доступность записи и вход в Spotify.".into(),
+                "Soloist не подтвердил изменение громкости. Проверьте выход в «Звук».".into(),
             );
         }
         if let Cmd::Play(h) = cmd {
-            for ms in [120, 220, 400, 750, 1100, 1400] {
+            for ms in [30, 65, 120, 220, 400, 750, 1100, 1400] {
                 thread::sleep(Duration::from_millis(ms));
                 let v = self.snapshot()?;
-                if let Some(mut n) = read_state(&v) {
+                if let Some(n) = read_state(&v) {
                     if crate::sound::matches_request(h, &n, &v) {
-                        if h.kind == Kind::Track {
-                            if n.hit.name.is_empty() {
-                                n.hit.name.clone_from(&h.name)
-                            }
-                            if n.hit.by.is_empty() {
-                                n.hit.by.clone_from(&h.by)
-                            }
-                            if n.hit.art.is_empty() {
-                                n.hit.art.clone_from(&h.art)
-                            }
-                            if n.hit.ms == 0 {
-                                n.hit.ms = h.ms
-                            }
-                        }
                         return Ok(Output::State(Some(n)));
                     }
                 }
@@ -264,59 +267,41 @@ impl Engine {
         Ok(Output::Sent)
     }
 }
-fn login(out: &[u8]) -> Option<bool> {
-    String::from_utf8_lossy(out)
-        .lines()
-        .find_map(|line| match line.trim() {
-            "logged in: yes" => Some(true),
-            "logged in: no" => Some(false),
-            _ => None,
-        })
-}
-fn arguments(cmd: &Cmd) -> Result<Vec<String>, String> {
-    Ok(match cmd {
-        Cmd::Play(h) | Cmd::Queue(h) if !h.blocked && spotify::valid_uri(&h.uri) => {
-            let queue = matches!(cmd, Cmd::Queue(_));
-            if queue && h.kind != Kind::Track {
-                return Err("В очередь можно добавить только трек.".into());
-            }
-            vec![
-                if queue { "add-to-queue" } else { "play" }.into(),
-                h.uri.clone(),
-            ]
-        }
-        Cmd::Pause => vec!["pause".into()],
-        Cmd::Resume => vec!["play".into()],
-        Cmd::Next => vec!["next".into()],
-        Cmd::Prev => vec!["prev".into()],
-        Cmd::Shuffle(b) => vec!["shuffle".into(), if *b { "on" } else { "off" }.into()],
-        Cmd::Repeat(state) => vec!["repeat".into(), state.to_string()],
-        Cmd::Volume(v) => vec!["volume".into(), v.min(&100).to_string()],
-        Cmd::Seek(v) => vec!["seek".into(), v.to_string()],
-        Cmd::State => vec!["now".into(), "--json".into()],
-        _ => return Err("Не удалось выбрать запись Spotify".into()),
-    })
-}
 fn read_state(v: &Value) -> Option<Now> {
     let d = &v["item"]["decorations"];
     let uri = spotify::clean(&v["item"]["uri"]);
     if v["is_active"] != true || v["status"] == "idle" || !spotify::valid_uri(&uri) {
         return None;
     }
-    let art = d["visual_identity"]["cover"]
+    // Spotifast protocol.rs: Soloist embeds the album and creator entities.
+    let covers = if d["visual_identity"]["cover"]
         .as_array()
-        .and_then(|list| list.first())
+        .is_some_and(|v| !v.is_empty())
+    {
+        &d["visual_identity"]["cover"]
+    } else {
+        &d["parent"]["entity"]["decorations"]["visual_identity"]["cover"]
+    };
+    let art = covers
+        .as_array()
+        .and_then(|list| {
+            list.iter()
+                .find(|row| row["size"] == "default")
+                .or_else(|| list.first())
+        })
         .map(|a| spotify::clean(&a["url"]))
         .unwrap_or_default();
     let by = d["creators"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|a| spotify::clean(&a["decorations"]["identity"]["name"]))
+        .map(|a| spotify::clean(&a.get("entity").unwrap_or(a)["decorations"]["identity"]["name"]))
+        .filter(|name| !name.is_empty())
         .collect::<Vec<_>>()
         .join(", ");
     Some(Now {
         hit: Hit {
+            slot: None,
             kind: Kind::Track,
             uri,
             name: spotify::clean(&d["identity"]["name"]),
@@ -347,10 +332,10 @@ mod tests {
             kind: Kind::Track,
             ..Default::default()
         };
-        assert_eq!(arguments(&Cmd::Play(h.clone())).unwrap(), ["play", &h.uri]);
+        assert_eq!(link::command(&Cmd::Play(h.clone())).unwrap()["uri"], h.uri);
         h.uri = "--api-key".into();
-        assert!(arguments(&Cmd::Play(h)).is_err());
-        assert_eq!(arguments(&Cmd::State).unwrap(), ["now", "--json"]);
+        assert!(link::command(&Cmd::Play(h)).is_err());
+        assert_eq!(link::command(&Cmd::State).unwrap()["command"], "get_state");
     }
     #[test]
     fn reads_position() {
@@ -360,18 +345,6 @@ mod tests {
         assert!(n.running);
         assert_eq!(n.hit.name, "In the End");
         assert_eq!(n.hit.ms, 220000)
-    }
-    #[test]
-    fn live_process_without_login_is_not_ready() {
-        assert_eq!(
-            login(b"soloist: reachable\r\n  logged in: no\r\n"),
-            Some(false)
-        );
-        assert_eq!(
-            login(b"soloist: reachable\n  logged in: yes\n  active device: no\n"),
-            Some(true)
-        );
-        assert_eq!(login(b"soloist: running\n"), None);
     }
     #[test]
     fn buffering_or_another_device_is_not_playing_here() {

@@ -272,6 +272,8 @@ impl Session {
                    self.retry=Some(Instant::now()+Duration::from_secs(seconds.into()));
                    return Err(format!("Лимит Spotify. Повторите через {seconds} с."))
                 }
+                Err(ureq::Error::Status(404,_)) if url.path().starts_with("/v1/playlists/") =>return Err("Spotify не открыл состав плейлиста. Это возможно для закрытых и редакционных подборок.".into()),
+                Err(ureq::Error::Status(403,_)) if url.path().starts_with("/v1/playlists/") =>return Err("Spotify ограничил доступ. Для личных списков можно дать разрешение на чтение.".into()),
                 Err(ureq::Error::Status(404,r))=>{
                     let error:serde_json::Value=serde_json::from_reader(r.into_reader().take(16384)).unwrap_or_default();
                     return Err(match error["error"]["reason"].as_str(){
@@ -296,10 +298,23 @@ impl Session {
         read_page(&v, offset)
     }
 }
-pub fn login(id: String, cancel: Arc<AtomicBool>) -> Result<Session, String> {
+pub fn login(id: String, cancel: Arc<AtomicBool>, lists: bool) -> Result<Session, String> {
     let verifier = random()?;
     let state = random()?;
-    let url = authorization(&id, &verifier, &state)?;
+    let mut url = authorization(&id, &verifier, &state)?;
+    if lists {
+        let fields: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| {
+                if k == "scope" {
+                    (k.into_owned(), format!("{SCOPES} playlist-read-private"))
+                } else {
+                    (k.into_owned(), v.into_owned())
+                }
+            })
+            .collect();
+        url.query_pairs_mut().clear().extend_pairs(fields);
+    }
     let listener = TcpListener::bind(HOST)
         .map_err(|_| "Порт 43821 занят. Закройте второе окно Resonara и повторите.")?;
     listener
@@ -428,6 +443,7 @@ pub fn track_uri(t: &Track) -> Option<String> {
 }
 #[derive(Clone, Default, Debug)]
 pub struct Hit {
+    pub slot: Option<usize>,
     pub kind: Kind,
     pub uri: String,
     pub name: String,
@@ -443,15 +459,22 @@ impl Hit {
             title: self.name.clone(),
             artist: self.by.clone(),
             src: Source::Page(web(&self.uri)),
+            ms: self.ms,
+            art: self.art.clone(),
+            blocked: self.blocked,
         }
     }
     pub fn from_track(t: &Track) -> Option<Self> {
         Some(Self {
+            slot: None,
             kind: Kind::Track,
             uri: track_uri(t)?,
             name: t.title.clone(),
             by: t.artist.clone(),
-            ..Default::default()
+            ms: t.ms,
+            art: t.art.clone(),
+            blocked: t.blocked,
+            explicit: false,
         })
     }
 }
@@ -505,6 +528,7 @@ pub fn hit(row: &serde_json::Value, kind: Kind) -> Option<Hit> {
         .map(|(_, s)| s.to_string())
         .unwrap_or_default();
     Some(Hit {
+        slot: None,
         kind,
         uri,
         name,
