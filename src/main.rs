@@ -5,6 +5,7 @@ mod catalog;
 mod controls;
 mod covers;
 mod discovery;
+mod home;
 mod install;
 mod library;
 mod link;
@@ -12,6 +13,7 @@ mod link;
 mod publisher;
 mod remote;
 mod sequence;
+mod settings;
 mod soloist;
 mod sound;
 mod spotify;
@@ -29,6 +31,8 @@ use std::{path::PathBuf, sync::mpsc, time::Duration};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
+    Home,
+    Settings,
     Shelf,
     Search,
     Collection,
@@ -46,6 +50,7 @@ enum Catalog {
 }
 #[derive(Default)]
 struct Search {
+    focus: bool,
     source: Catalog,
     session: Option<spotify::Session>,
     id: String,
@@ -146,7 +151,7 @@ impl Player {
         Self {
             db,
             path,
-            view: View::Search,
+            view: View::Home,
             shelf: Default::default(),
             artist_play: None,
             msg: String::new(),
@@ -194,17 +199,26 @@ impl Player {
         self.finder.deadline = None;
         self.artist_play = None;
         self.shelf.autoplay = false;
+        if self.view == View::Settings && v != View::Settings {
+            zeroize::Zeroize::zeroize(&mut self.sound.key)
+        }
+        self.sound.dialog = false;
         self.view = v;
+        self.finder.focus = v == View::Search;
+        if v == View::Settings && self.can_control() && !self.sound.working {
+            self.sound.add(Cmd::Devices)
+        }
         self.filter.clear();
         self.msg.clear()
     }
     fn items(&self) -> &[Track] {
         match self.view {
+            View::Home => &self.db.recent,
             View::Search => &self.results,
             View::Collection => &self.db.collection.items,
             View::Queue => &self.db.queue,
             View::List(i) => &self.db.lists[i].items,
-            View::Remote | View::Shelf => &[],
+            View::Settings | View::Remote | View::Shelf => &[],
         }
     }
     fn load(
@@ -617,7 +631,7 @@ impl Player {
                                 self.results = self.finder.page.items.clone();
                                 if let Some(h) = self.artist_play.take() {
                                     if h.name == q && self.view == View::Search {
-                                        self.from_search(h, None)
+                                        self.play_search_hit(h, None)
                                     }
                                 }
                                 if self.finder.page.hits.is_empty()
@@ -711,9 +725,9 @@ impl Player {
             self.save()
         }
         self.bottom(ctx);
-        self.audio_dialog(ctx);
         self.sidebar(ctx);
         self.content(ctx);
+        self.audio_dialog(ctx);
         self.dialogs(ctx);
         if !self.sound.pending.is_empty()
             && self.sound.pairing.is_none()
@@ -743,12 +757,12 @@ fn style(ctx: &egui::Context) {
     visuals.override_text_color = Some(C::from_rgb(235, 236, 243));
     visuals.panel_fill = ui::BASE;
     visuals.window_fill = ui::SIDE;
-    visuals.extreme_bg_color = C::from_rgb(16, 17, 23);
-    visuals.selection.bg_fill = C::from_rgb(57, 81, 90);
+    visuals.extreme_bg_color = C::from_rgb(9, 9, 10);
+    visuals.selection.bg_fill = C::from_rgb(102, 53, 39);
     visuals.widgets.inactive.bg_fill = ui::RAISED;
     visuals.widgets.inactive.weak_bg_fill = ui::RAISED;
-    visuals.widgets.hovered.weak_bg_fill = C::from_rgb(58, 64, 79);
-    visuals.widgets.active.weak_bg_fill = C::from_rgb(65, 82, 89);
+    visuals.widgets.hovered.weak_bg_fill = C::from_rgb(57, 57, 60);
+    visuals.widgets.active.weak_bg_fill = C::from_rgb(88, 55, 45);
     ctx.set_visuals(visuals);
     ctx.style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8., 7.);

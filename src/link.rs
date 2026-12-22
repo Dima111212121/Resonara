@@ -13,7 +13,7 @@ use std::{
 use tungstenite::{client::client_with_config, protocol::WebSocketConfig, Message, WebSocket};
 
 const OFFLINE: &str = "Нет ответа от Soloist на этом ПК. Повторите запуск.";
-const REJECTED: &str = "Soloist отклонил команду. Проверьте привязку в разделе «Звук».";
+const REJECTED: &str = "Soloist отклонил команду. Проверьте привязку в настройках звука.";
 const LIMIT: usize = 1024 * 1024;
 
 #[derive(Default)]

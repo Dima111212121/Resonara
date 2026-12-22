@@ -1,12 +1,11 @@
 //! Playback strip and a dock opened only by the listener.
-use super::ui::{clipped, hint, panel, primary, ACC, BASE, DIM, SIDE};
+use super::ui::{clipped, ACC, BASE, DIM};
 use super::*;
 use egui::{pos2, vec2, Align2, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui};
-use zeroize::Zeroize;
 
 const FAVORITES: &str = "Любимые треки";
-const INK: C = C::from_rgb(187, 198, 233);
-fn timestamp(ms: u64) -> String {
+const INK: C = C::from_rgb(220, 220, 222);
+pub(super) fn timestamp(ms: u64) -> String {
     format!("{}:{:02}", ms / 60000, (ms / 1000) % 60)
 }
 
@@ -45,7 +44,7 @@ fn icon(ui: &mut Ui, c: Pos2, what: Icon, label: &str, on: bool, enabled: bool) 
     let p = ui.painter();
     let hot = (res.hovered() || res.has_focus()) && enabled;
     let mut color = if !enabled {
-        C::from_rgb(86, 92, 113)
+        C::from_rgb(83, 83, 86)
     } else if on {
         ACC
     } else if hot {
@@ -54,10 +53,10 @@ fn icon(ui: &mut Ui, c: Pos2, what: Icon, label: &str, on: bool, enabled: bool) 
         INK
     };
     if big {
-        p.circle_filled(c, 17., color);
+        p.circle_filled(c, 17., if enabled { ACC } else { color });
         color = BASE;
     } else if hot {
-        p.circle_filled(c, 14., C::from_rgb(53, 57, 73));
+        p.circle_filled(c, 14., C::from_rgb(57, 57, 60));
     }
     let point = |x, y| c + vec2(x, y);
     let line = |points: &[(f32, f32)]| {
@@ -216,7 +215,7 @@ fn slider(ui: &mut Ui, rect: Rect, id: &str, label: &str, v: &mut u64, max: u64)
     let rail = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.));
     let end = rail.left() + rail.width() * (*v).min(max) as f32 / max.max(1) as f32;
     let p = ui.painter();
-    p.rect_filled(rail, 2., C::from_rgb(72, 76, 95));
+    p.rect_filled(rail, 2., C::from_rgb(72, 72, 75));
     if max > 0 {
         p.rect_filled(
             Rect::from_min_max(rail.min, pos2(end, rail.bottom())),
@@ -231,8 +230,12 @@ fn slider(ui: &mut Ui, rect: Rect, id: &str, label: &str, v: &mut u64, max: u64)
     r.on_hover_text(label);
     (moving, commit)
 }
+pub(super) fn speaker(ui: &mut Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(29., 29.), Sense::hover());
+    icon(ui, r.center(), Icon::Volume, "Сейчас играет", true, true);
+}
 impl Player {
-    fn favorite(&self) -> Option<usize> {
+    pub(super) fn favorite(&self) -> Option<usize> {
         self.db
             .lists
             .iter()
@@ -292,7 +295,7 @@ impl Player {
         };
         let sub = if let Some(h) = chosen {
             if h.by.is_empty() {
-                "Spotify".to_string()
+                "Исполнитель не указан".to_string()
             } else {
                 h.by.clone()
             }
@@ -305,10 +308,14 @@ impl Player {
         } else {
             "Пробел для паузы".into()
         };
+        let source = self.sound.active_source().cloned();
         let p = ui.painter().with_clip_rect(text_rect);
-        for (label, dy, size, color) in
-            [(title, -10., 15., C::WHITE), (sub.as_str(), 10., 13., DIM)]
-        {
+        let (y1, y2) = if source.is_some() {
+            (-18., 0.)
+        } else {
+            (-10., 10.)
+        };
+        for (label, dy, size, color) in [(title, y1, 15., C::WHITE), (sub.as_str(), y2, 13., DIM)] {
             p.text(
                 at(start) + vec2(0., dy),
                 Align2::LEFT_CENTER,
@@ -317,8 +324,37 @@ impl Player {
                 color,
             );
         }
-        ui.interact(text_rect, ui.id().with("playing"), Sense::hover())
-            .on_hover_text(format!("{title}  ·  {sub}"));
+        if let Some(s) = source {
+            p.text(
+                at(start) + vec2(0., 17.),
+                Align2::LEFT_CENTER,
+                &s.name,
+                FontId::proportional(12.),
+                ACC,
+            );
+            if ui
+                .interact(text_rect, ui.id().with("playing"), Sense::click())
+                .on_hover_text(format!("{title}  ·  {sub}\nОткрыть  ·  {}", s.name))
+                .clicked()
+            {
+                if matches!(s.kind, Kind::Playlist | Kind::Album) {
+                    self.open_shelf(s, false)
+                } else if let Some(i) = self
+                    .db
+                    .lists
+                    .iter()
+                    .position(|p| s.by == "Плейлист Resonara" && p.name == s.name)
+                {
+                    self.switch(View::List(i))
+                } else {
+                    self.switch(View::Queue)
+                }
+            }
+        } else {
+            ui.interact(text_rect, ui.id().with("playing"), Sense::hover())
+                .on_hover_text(format!("{title}  ·  {sub}"));
+        }
+
         let track_ms = track.as_ref().map_or(0, |t| t.ms);
         if let Some(t) = track {
             let liked = self
@@ -603,15 +639,15 @@ impl Player {
         egui::TopBottomPanel::bottom("bar")
             .frame(
                 egui::Frame::new()
-                    .fill(C::from_rgb(30, 32, 45))
+                    .fill(C::from_rgb(7, 7, 8))
                     .inner_margin(egui::Margin::symmetric(15, 7)),
             )
             .show(ctx, |ui| {
                 self.strip(ui, ctx);
                 if !self.sound.status.is_empty() {
                     ui.horizontal(|ui| {
-                        if ui.small_button("Звук").clicked() {
-                            self.toggle_devices()
+                        if ui.small_button("Настройки").clicked() {
+                            self.switch(View::Settings)
                         }
                         if self.sound.pairing.is_some() {
                             if ui.small_button("Отменить").clicked() {
@@ -638,194 +674,6 @@ impl Player {
     }
     pub(super) fn can_control(&self) -> bool {
         self.finder.session.as_ref().is_some_and(|s| s.controls)
-    }
-    pub(super) fn toggle_devices(&mut self) {
-        self.sound.dialog = !self.sound.dialog;
-        if !self.sound.dialog {
-            self.sound.key.zeroize()
-        } else if !self.sound.local && self.can_control() {
-            self.sound.add(Cmd::Devices)
-        }
-    }
-    fn mode(&mut self, local: bool) {
-        if self.sound.local == local {
-            return;
-        }
-        if self.sound.preview.is_none() {
-            self.sound.preview = self.sound.now.as_ref().map(|n| n.hit.clone())
-        }
-        if !local {
-            self.sound.key.zeroize()
-        }
-        self.sound.mode(local);
-        if !local && self.can_control() {
-            self.sound.add(Cmd::Devices)
-        }
-    }
-    fn device_settings(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
-            ui.strong("Вывод звука");
-            if ui
-                .selectable_label(self.sound.local, "На этом ПК · Soloist")
-                .clicked()
-            {
-                self.mode(true)
-            }
-            if ui
-                .selectable_label(!self.sound.local, "Spotify Connect")
-                .clicked()
-            {
-                self.mode(false)
-            }
-            if !self.sound.local && self.can_control() && ui.button("Обновить список").clicked()
-            {
-                self.spotify_cmd(Cmd::Devices)
-            }
-        });
-        if self.sound.local {
-            let installed = self.sound.path.is_file();
-            if installed && self.sound.now.is_some() {
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.sound.linear, "Шкала Spotify 1 к 1");
-                    hint(
-                        ui,
-                        "По умолчанию тихая часть шкалы приподнята. Переключение не меняет звук.",
-                    );
-                });
-            }
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.sound.key)
-                        .password(true)
-                        .hint_text(if installed {
-                            "Ключ только при первом входе"
-                        } else {
-                            "Вставьте личный ключ Soloist"
-                        })
-                        .desired_width(270.),
-                );
-                let valid = installed || !self.sound.key.trim().is_empty();
-                if ui
-                    .add_enabled(
-                        valid,
-                        primary(if installed {
-                            "Запустить Soloist"
-                        } else {
-                            "Установить и запустить"
-                        }),
-                    )
-                    .clicked()
-                {
-                    self.start_engine(ctx)
-                }
-                ui.hyperlink_to(
-                    "Получить ключ ↗",
-                    "https://developer.spotify.com/dashboard/soloist",
-                );
-                #[cfg(windows)]
-                if ui.button("Выбрать soloist.exe").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Soloist", &["exe"])
-                        .pick_file()
-                    {
-                        self.sound.path = path
-                    }
-                }
-            });
-            ui.horizontal(|ui|{
-                ui.hyperlink_to("Soloist на сайте Spotify ↗","https://developer.spotify.com/personal/documentation/soloist/reference/downloads-and-updates");
-                if installed{clipped(ui,&self.sound.path.to_string_lossy(),DIM)}
-                else{hint(ui,"Загрузка с сервера Spotify для Windows x64. Ключ получает только Soloist.")}
-            });
-            hint(ui,"При первом входе откройте Spotify на этом ПК и выберите Resonara в списке устройств. Используйте только официальный файл.");
-        } else if self.can_control() {
-            hint(ui,"Без ключа Soloist. Для автоматического выбора оставьте активным плеер на компьютере. Можно указать другой выход вручную.");
-            egui::ScrollArea::horizontal()
-                .id_salt("outputs")
-                .max_height(47.)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(self.sound.device.is_empty(), "Авто · компьютер")
-                            .clicked()
-                        {
-                            self.sound.name.clear();
-                            self.sound.device.clear()
-                        }
-                        for d in &self.sound.devices {
-                            if ui
-                                .selectable_label(
-                                    self.sound.device == d.id,
-                                    format!(
-                                        "{}{}",
-                                        d.name,
-                                        if d.active { "  ·  активно" } else { "" }
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                self.sound.name.clone_from(&d.name);
-                                self.sound.device.clone_from(&d.id);
-                            }
-                        }
-                    });
-                    ui.add_space(7.);
-                });
-        } else {
-            hint(
-                ui,
-                "Для Spotify Connect войдите с Premium и разрешите управление воспроизведением.",
-            );
-            if ui.add(primary("Разрешить управление Spotify")).clicked() {
-                self.toggle_devices();
-                self.finder.settings = true;
-                if let Some(s) = &self.finder.session {
-                    self.finder.id = s.id.clone();
-                    self.login(ctx)
-                }
-            }
-        }
-    }
-    pub(super) fn audio_dialog(&mut self, ctx: &egui::Context) {
-        if !self.sound.dialog {
-            return;
-        }
-        egui::TopBottomPanel::bottom("devices")
-            .frame(panel(SIDE, 12))
-            .show(ctx, |ui| {
-                let idle = !self.busy
-                    && !self.sound.working
-                    && (self.sound.pending.is_empty() || self.sound.pairing.is_some());
-                ui.add_enabled_ui(idle, |ui| self.device_settings(ui, ctx));
-                ui.horizontal(|ui| {
-                    if ui.button("Свернуть").clicked() {
-                        self.toggle_devices()
-                    }
-                    if !idle && !self.sound.quiet {
-                        ui.spinner();
-                    }
-                    if let Some(h) = self
-                        .sound
-                        .preview
-                        .clone()
-                        .or_else(|| self.sound.now.as_ref().map(|n| n.hit.clone()))
-                    {
-                        if self.sound.pairing.is_none()
-                            && ui
-                                .add_enabled(
-                                    idle && (!self.sound.local
-                                        || (self.sound.path.is_file()
-                                            && self.sound.key.is_empty())),
-                                    primary("▶ Слушать здесь"),
-                                )
-                                .clicked()
-                        {
-                            self.spotify_cmd(Cmd::Play(h.clone()))
-                        }
-                        clipped(ui, &h.name, ACC)
-                    }
-                });
-            });
     }
 }
 #[cfg(test)]

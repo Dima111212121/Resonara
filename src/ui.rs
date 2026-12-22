@@ -2,12 +2,12 @@ use super::*;
 use egui::{
     vec2, Align, Button, Frame, Label, Layout, Margin, RichText as T, ScrollArea, TextEdit, Ui,
 };
-pub const BASE: C = C::from_rgb(20, 21, 28);
-pub const SIDE: C = C::from_rgb(26, 28, 37);
-pub const RAISED: C = C::from_rgb(38, 41, 54);
-pub(super) const ACC: C = C::from_rgb(155, 232, 204);
-pub(super) const DIM: C = C::from_rgb(160, 166, 187);
-pub(super) const GREY: C = C::from_rgb(141, 146, 161);
+pub const BASE: C = C::from_rgb(16, 16, 17);
+pub const SIDE: C = C::from_rgb(24, 24, 25);
+pub const RAISED: C = C::from_rgb(42, 42, 44);
+pub(super) const ACC: C = C::from_rgb(255, 126, 82);
+pub(super) const DIM: C = C::from_rgb(171, 171, 177);
+pub(super) const GREY: C = C::from_rgb(141, 141, 146);
 pub(super) fn primary(s: &str) -> Button<'_> {
     Button::new(T::new(s).strong().color(BASE))
         .fill(ACC)
@@ -17,7 +17,7 @@ fn nav(ui: &mut Ui, text: &str, active: bool) -> bool {
     let col = if active {
         ACC
     } else {
-        C::from_rgb(212, 215, 228)
+        C::from_rgb(222, 222, 226)
     };
     ui.add_sized(
         [ui.available_width(), 35.],
@@ -62,13 +62,20 @@ impl Player {
                 });
                 ui.add_space(18.);
                 for (v, name) in [
+                    (View::Home, "Главная".to_string()),
                     (View::Search, "Поиск".to_string()),
                     (View::Collection, "Медиатека".into()),
                     (
                         View::Queue,
-                        format!("Очередь   {}", self.db.queue.len() + self.sound.queue.len()),
+                        format!(
+                            "Очередь   {}",
+                            self.db.queue.len()
+                                + self.sound.queue.len()
+                                + self.sound.list.as_ref().map_or(0, |l| l.upcoming().count())
+                        ),
                     ),
                     (View::Remote, "Пульт Windows".into()),
+                    (View::Settings, "Настройки".into()),
                 ] {
                     if nav(ui, &name, v == self.view) {
                         self.switch(v);
@@ -115,7 +122,16 @@ impl Player {
                         self.new_playlist(None)
                     }
                     for i in 0..self.db.lists.len() {
-                        if nav(ui, &self.db.lists[i].name, self.view == View::List(i)) {
+                        let label = &self.db.lists[i].name;
+                        let active = self.sound.active_source().is_some_and(|s| {
+                            s.uri.is_empty() && s.by == "Плейлист Resonara" && s.name == *label
+                        });
+                        let title = if active {
+                            format!("▶   {label}")
+                        } else {
+                            label.clone()
+                        };
+                        if nav(ui, &title, self.view == View::List(i) || active) {
                             self.switch(View::List(i))
                         }
                     }
@@ -170,6 +186,8 @@ impl Player {
 
     pub(super) fn content(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().frame(panel(BASE,21)).show(ctx,|ui|{
+    if self.view==View::Home{self.home(ui,ctx);return}
+    if self.view==View::Settings{self.settings_page(ui,ctx);return}
     if self.view==View::Shelf{self.shelf_page(ui,ctx);return}
     if self.view==View::Remote{self.sessions(ui,ctx);return}
     let title=match self.view{View::Search=>"Поиск музыки",View::Collection=>"Медиатека",View::List(n)=>&self.db.lists[n].name,View::Queue=>"Следующие треки",_=>""};
@@ -184,7 +202,7 @@ impl Player {
              ui.checkbox(&mut self.only_playable,"Только доступные");
            }
            let sp:Vec<_>=self.items().iter().filter(|t|t.matches(&self.filter)).filter_map(Hit::from_track).collect();
-           if !sp.is_empty()&&ui.button("Слушать в Spotify").on_hover_text("Воспроизвести треки списка через Spotify, без других источников").clicked(){self.start_spotify_list(sp);}
+           if !sp.is_empty()&&ui.button("Слушать через Spotify").on_hover_text("Воспроизвести треки списка через Spotify, без других источников").clicked(){self.start_spotify_list(sp);}
            let selection=self.select();
            if ui.add_enabled(!selection.is_empty(),primary(if self.view==View::Queue{"Начать очередь"}else{"Слушать"})).on_hover_text("Играть доступные треки по порядку. Заменяет очередь.").clicked(){
               let skipped=self.items().iter().filter(|t|t.matches(&self.filter)).count()-selection.len();
@@ -196,6 +214,7 @@ impl Player {
            }else if matches!(self.view,View::List(_))&&ui.button("Удалить список").clicked(){self.delete_list=true}
         });
     }
+    if self.view==View::Queue && self.sound.list.is_some(){self.queue_preview(ui);if self.db.queue.is_empty(){return}}
     if self.view==View::Queue && !self.sound.queue.is_empty(){
        ui.separator();ui.strong("Отправлено в очередь Spotify");
        ScrollArea::vertical().id_salt("queued_spotify").max_height(120.).show(ui,|ui|{for h in &self.sound.queue{clipped(ui,&format!("{}   ·   {}",h.name,h.by),DIM);}});
@@ -225,8 +244,8 @@ impl Player {
     ScrollArea::vertical().id_salt(("tracks",self.view_id())).auto_shrink([false,false]).show_rows(ui,53.,visible.len(),|ui,range|{
       for vi in range{
         let i=visible[vi];let t=&self.items()[i];let is_spotify=spotify::track_uri(t).is_some();let active=self.available(t)||is_spotify;
-        let selected=self.db.paused_at.as_ref().is_some_and(|cur|cur.src==t.src);
-        let shade=if selected{C::from_rgb(32,57,55)}else if vi%2==0{SIDE}else{BASE};
+        let selected=if let Some(n)=&self.sound.now{spotify::track_uri(t).is_some_and(|u|u==n.hit.uri)}else{self.db.paused_at.as_ref().is_some_and(|cur|cur.src==t.src)};
+        let shade=if selected{C::from_rgb(62,37,29)}else if vi%2==0{SIDE}else{BASE};
         ui.push_id(i,|ui|{
           Frame::new().fill(shade).inner_margin(Margin::symmetric(8,4)).corner_radius(8.).show(ui,|ui|{
            let w=ui.available_width();ui.set_min_width(w);ui.set_min_height(45.);
@@ -271,6 +290,8 @@ impl Player {
     }
     fn view_id(&self) -> usize {
         match self.view {
+            View::Home => usize::MAX - 2,
+            View::Settings => usize::MAX - 1,
             View::Shelf => usize::MAX,
             View::Search => 0,
             View::Queue => 1,

@@ -167,7 +167,7 @@ impl Engine {
                 }
             }
         }
-        Err("Soloist не подтвердил вход. Повторите запуск в разделе «Звук».".into())
+        Err("Soloist не подтвердил вход. Повторите запуск в настройках звука.".into())
     }
     fn snapshot(&mut self) -> Result<Value, String> {
         self.request(link::command(&Cmd::State)?)
@@ -239,14 +239,15 @@ impl Engine {
                 thread::sleep(Duration::from_millis(ms));
                 let v = self.snapshot()?;
                 if v["is_active"] != true {
-                    return Err("Выход изменился. Проверьте устройство в «Звук».".into());
+                    return Err("Выход изменился. Проверьте устройство в настройках звука.".into());
                 }
                 if v["volume"].as_u64() == Some(*goal as u64) {
                     return Ok(Output::Level(*goal));
                 }
             }
             return Err(
-                "Soloist не подтвердил изменение громкости. Проверьте выход в «Звук».".into(),
+                "Soloist не подтвердил изменение громкости. Проверьте выход в настройках звука."
+                    .into(),
             );
         }
         if let Cmd::Play(h) = cmd {
@@ -260,7 +261,7 @@ impl Engine {
                 }
             }
             return Err(
-                "Soloist не подтвердил запуск трека. Проверьте устройство в «Звук» и повторите ▶."
+                "Soloist не подтвердил запуск трека. Проверьте устройство в настройках звука и повторите ▶."
                     .into(),
             );
         }

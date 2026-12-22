@@ -143,7 +143,7 @@ impl Sound {
         self.now = None;
         self.seek = None;
         self.gain = None;
-        self.devices.clear();
+        self.native = None;
         self.queue.clear();
         self.local = local;
     }
@@ -247,12 +247,19 @@ impl Sound {
                 return;
             }
         }
-        if !matches!(cmd, Some(Cmd::State)) {
+        if !matches!(cmd, Some(Cmd::State | Cmd::Devices)) {
             self.status.clear();
         }
         let mut refresh = false;
         match result {
             Err(e) => {
+                if matches!(cmd, Some(Cmd::Devices)) {
+                    self.devices.clear();
+                    if self.pairing.is_none() {
+                        self.status = e
+                    }
+                    return;
+                }
                 if !newer {
                     self.resume_after_pair = false;
                     self.pairing = None;
@@ -307,7 +314,7 @@ impl Sound {
                 self.resume_after_pair = false;
             }
             Ok(Output::Devices(devices)) => {
-                if devices.is_empty() {
+                if devices.is_empty() && !self.local {
                     self.status =
                         "Активных устройств нет. Запустите Spotify на ПК или настройте Soloist."
                             .into()
@@ -574,7 +581,7 @@ trait Api {
             }
         }
         Err(format!(
-            "«{}» не подключился. В «Звук» выберите активный компьютер.",
+            "«{}» не подключился. В настройках звука выберите активный компьютер.",
             d.name
         ))
     }
@@ -593,7 +600,9 @@ fn choose(list: &[Device], id: &str, name: &str) -> Result<Device, String> {
         if let (Some(d), None) = (matches.next(), matches.next()) {
             return Ok(d.clone());
         }
-        return Err("Выбранное устройство изменилось. Выберите его снова в разделе «Звук».".into());
+        return Err(
+            "Выбранное устройство изменилось. Выберите его снова в настройках звука.".into(),
+        );
     }
     if let Some(d) = list.iter().find(|d| d.active && d.computer) {
         return Ok(d.clone());
@@ -606,7 +615,7 @@ fn choose(list: &[Device], id: &str, name: &str) -> Result<Device, String> {
             return Ok(d.clone());
         }
     }
-    Err("Нет активного ПК. В «Звук» выберите устройство или подключите Soloist.".into())
+    Err("Нет активного ПК. В настройках звука выберите устройство или подключите Soloist.".into())
 }
 fn state(v: &Value, id: &str) -> Option<Now> {
     let d = &v["device"];
@@ -709,7 +718,7 @@ fn play_with(
         }
     }
     Err(format!(
-        "«{}» не подтвердил запуск. Проверьте выход в «Звук» и повторите ▶.",
+        "«{}» не подтвердил запуск. Проверьте выход в настройках звука и повторите ▶.",
         target.name
     ))
 }

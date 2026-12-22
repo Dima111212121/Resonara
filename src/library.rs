@@ -157,6 +157,8 @@ pub struct Library {
     #[serde(default)]
     pub recent: Vec<Track>,
     #[serde(default)]
+    pub recent_outputs: Vec<String>,
+    #[serde(default)]
     pub linear: bool,
     #[serde(default)]
     pub prefer_connect: bool,

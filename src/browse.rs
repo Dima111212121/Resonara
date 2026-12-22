@@ -155,7 +155,7 @@ impl Player {
             self.spotify_cmd(Cmd::Play(h))
         }
     }
-    pub(super) fn from_search(&mut self, h: Hit, index: Option<usize>) {
+    pub(super) fn play_search_hit(&mut self, h: Hit, index: Option<usize>) {
         if let Some(i) = index {
             self.shelf_play(i);
             return;

@@ -42,6 +42,11 @@ impl Player {
         self.run_list(
             Hit {
                 name,
+                by: if matches!(self.view, View::List(_)) {
+                    "Плейлист Resonara".into()
+                } else {
+                    String::new()
+                },
                 ..Default::default()
             },
             hits,
@@ -108,12 +113,13 @@ impl Player {
         }
         if self.sound.local {
             if !self.sound.path.is_file() {
-                self.sound.status = "Откройте «Звук» и подключите Soloist для этого ПК.".into();
+                self.sound.status =
+                    "Подключите Soloist один раз в настройках воспроизведения.".into();
                 return;
             }
         } else if !self.finder.session.as_ref().is_some_and(|s| s.controls) {
             self.sound.status =
-                "В разделе «Звук» разрешите управление Spotify или подключите Soloist.".into();
+                "В настройках звука разрешите управление Spotify или подключите Soloist.".into();
             return;
         }
         self.sound.add(cmd);
@@ -186,7 +192,10 @@ impl Player {
                 }
             }
         }
-        if self.sound.working || self.busy && !self.sound.local {
+        if self.sound.working
+            || self.busy
+                && (!self.sound.local || matches!(self.sound.pending.front(), Some(Cmd::Devices)))
+        {
             return;
         }
         if self.sound.pairing.is_some() {
@@ -208,7 +217,7 @@ impl Player {
             }
             let path = self.sound.path.clone();
             let e = self.sound.engine.clone();
-            let local = self.sound.local;
+            let local = self.sound.local && !matches!(cmd, Cmd::Devices);
             let initial = self.db.level;
             let context = if matches!(cmd, Cmd::Play(_)) && !self.busy && self.can_control() {
                 self.sound.staged.as_ref().and_then(sound::context_body)
@@ -228,7 +237,7 @@ impl Player {
                     name.clone_from(&n.device)
                 }
             }
-            if local && context.is_some() {
+            if !local || context.is_some() {
                 self.busy = true;
             }
             self.transport(
@@ -302,7 +311,7 @@ impl Player {
         } else if matches!(h.kind, Kind::Playlist | Kind::Album) {
             self.open_shelf(h, false)
         } else {
-            self.from_search(h, None)
+            self.play_search_hit(h, None)
         }
     }
     pub(super) fn search_header(&mut self, ui: &mut Ui, ctx: &egui::Context) {
@@ -319,6 +328,9 @@ impl Player {
         };
         ui.horizontal(|ui| {
             let id = ui.make_persistent_id("search");
+            if std::mem::take(&mut self.finder.focus) {
+                ui.memory_mut(|m| m.request_focus(id))
+            }
             if ui.memory(|m| m.has_focus(id)) && !options.is_empty() {
                 let k = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
                 if k(egui::Key::ArrowDown) {
@@ -414,17 +426,6 @@ impl Player {
             {
                 self.finder.settings = true;
             }
-            if ui
-                .button(if self.sound.local {
-                    "Звук · Soloist"
-                } else {
-                    "Звук · Connect"
-                })
-                .clicked()
-            {
-                self.toggle_devices()
-            }
-
             if self.finder.source == Catalog::Local {
                 ui.checkbox(&mut self.only_playable, "Только доступные");
             }
@@ -580,7 +581,7 @@ impl Player {
                                 },
                             );
                             if ui.add_enabled(!h.blocked, primary("▶ Играть")).clicked() {
-                                self.from_search(h.clone(), None)
+                                self.play_search_hit(h.clone(), None)
                             }
                         });
                     });
@@ -657,7 +658,7 @@ impl Player {
                 })
                 .clicked()
             {
-                self.from_search(h.clone(), index)
+                self.play_search_hit(h.clone(), index)
             }
             let start = ui.next_widget_position();
             self.art.show(ui, h, 42.);
@@ -671,6 +672,9 @@ impl Player {
                     .clicked()
             {
                 self.open_shelf(h.clone(), false)
+            }
+            if source {
+                controls::speaker(ui);
             }
             let space = if h.kind == Kind::Track { 238. } else { 150. };
             ui.allocate_ui_with_layout(
@@ -689,7 +693,7 @@ impl Player {
                         && !h.blocked
                     {
                         if let Some(i) = index {
-                            self.from_search(h.clone(), Some(i))
+                            self.play_search_hit(h.clone(), Some(i))
                         } else {
                             self.pick(h.clone(), ctx)
                         }
@@ -862,6 +866,7 @@ mod tests {
     #[test]
     fn connected_search_and_playback_render_at_minimum_size() {
         let mut p = Player::new(None);
+        p.view = View::Search;
         p.query = "Lin".into();
         p.finder.session = Some(session());
         p.finder.page = sample();
