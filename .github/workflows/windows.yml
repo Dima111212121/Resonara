@@ -10,7 +10,36 @@ env:
   CARGO_PROFILE_RELEASE_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
 jobs:
+  regression:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - run: rustup toolchain install 1.98.0 --profile minimal
+      - run: python scripts/prepare.py
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .work
+          shared-key: tests-windows
+          cache-on-failure: true
+      - name: Test native profile, updates, controls, device sync, playlists and skins
+        working-directory: .work
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: >-
+          cargo +1.98.0 test --config ../scripts/ci.toml --locked --lib
+          --no-default-features --features soloist-native-audio --
+          resonara single_instance::tests:: remote_track_intent a_stale_queue
+          remote_volume a_pushed_volume shuffling_remote playback_reports
+          shuffle_toggle changing_songs_by_hand a_remote_song_end playlist_edit
+          playlist_refresh positioned_playlist a_stale_contains a_liked_row
+          a_takeover_by_another_device transferring_back liked_cache
+          skin::wmp::ribbon_tests:: skin::wmp::wide_tests::
+          --test-threads=2
   test:
+    if: "!startsWith(github.event.head_commit.message, 'test: ')"
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,7 +74,7 @@ jobs:
   release:
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release: v')
-    needs: test
+    needs: [test, regression]
     runs-on: ubuntu-latest
     permissions:
       contents: write
