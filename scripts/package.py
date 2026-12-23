@@ -24,12 +24,15 @@ dist.mkdir(exist_ok=True)
 bundle = dist / f'Resonara-Windows-x64-{version}.zip'
 update = dist / 'resonara-windows-x64.exe'
 shutil.copyfile(build / 'resonara.exe', update)
-notices = ['Sources and licenses of unmodified dependencies.']
+notices = ["Dependency sources and license notices."]
 for package in metadata['packages']:
     if package['source'] is None:
         continue
     name, v = package['name'], package['version']
-    notices.append(f"\n{name} {v} | {package['license']} | https://crates.io/api/v1/crates/{name}/{v}/download")
+    source = package["source"]
+    if source.startswith("registry+"):
+        source = f"https://crates.io/api/v1/crates/{name}/{v}/download"
+    notices.append(f"\n{name} {v} | {package['license']} | {source}")
     base = Path(package['manifest_path']).parent
     for folder in [base, base / 'fonts', base / 'src' / 'fonts', base / 'third_party' / 'fiat']:
         if not folder.is_dir():

@@ -23,11 +23,17 @@ jobs:
         with:
           workspaces: .work
           shared-key: resonance-win
-          save-if: true
+          save-if: "true"
           cache-on-failure: true
       - name: Build native Windows player
         working-directory: .work
         run: cargo +1.98.0 build --locked --release --bin resonara --no-default-features --features soloist-native-audio
+      - name: Check that the Windows binary starts
+        working-directory: .work
+        run: |
+          $p = Start-Process -FilePath ./target/release/resonara.exe -ArgumentList '--version' -PassThru
+          if (-not $p.WaitForExit(30000)) { $p.Kill(); throw 'Startup timed out' }
+          if ($p.ExitCode -ne 0) { throw "Exit code $($p.ExitCode)" }
       - name: Verify and package Windows x64
         run: python scripts/package.py
       - uses: actions/upload-artifact@v4
@@ -66,5 +72,5 @@ jobs:
           if [[ "$version" == *-* ]]; then extra+=(--prerelease); fi
           gh release create "v$version" --target "$GITHUB_SHA" --title "Resonara $version" \
             "${extra[@]}" --generate-notes \
-            --notes "Windows x64. Для первого запуска скачайте ZIP и распакуйте папку. Запустите resonara.exe. Отдельный EXE нужен для обновления из плеера. Для поиска в Spotify подключите свой Client ID. Сборка без подписи Authenticode." \
+            --notes "Windows x64. Для первого запуска скачайте ZIP и распакуйте папку. Запустите resonara.exe. Отдельный EXE нужен для обновления из плеера. Клиент на базе Spotifast 0.18.0. После перехода из Alpha 5 потребуется вход в Spotify. Для локального звука выберите встроенный проигрыватель. Сборка без подписи Authenticode." \
             "${zip[0]}" resonara-windows-x64.exe SHA256SUMS.txt
