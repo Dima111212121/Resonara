@@ -1,0 +1,455 @@
+--- a/src/auth.rs
++++ b/src/auth.rs
+@@ -36,7 +36,8 @@
+ 
+ /// The port of the personal app's redirect URI, which the listener
+ /// registers with their app exactly as [`personal_redirect_uri`] spells it.
+-pub const WEB_REDIRECT_PORT: u16 = 8989;
++pub const WEB_REDIRECT_PORT: u16 = 43821;
++const WEB_PATH: &str = "/callback";
+ 
+ pub const REDIRECT_PATH: &str = "/login";
+ 
+@@ -104,13 +105,16 @@
+     }
+ 
+     pub fn redirect_uri(&self) -> String {
++        if self.redirect_port == WEB_REDIRECT_PORT {
++            return personal_redirect_uri();
++        }
+         format!("http://127.0.0.1:{}{REDIRECT_PATH}", self.redirect_port)
+     }
+ }
+ 
+ /// The redirect URI a personal app must list, to the character.
+ pub fn personal_redirect_uri() -> String {
+-    format!("http://127.0.0.1:{WEB_REDIRECT_PORT}{REDIRECT_PATH}")
++    format!("http://127.0.0.1:{WEB_REDIRECT_PORT}{WEB_PATH}")
+ }
+ 
+ /// Whether `id` has the shape of a Spotify Client ID: 32 hexadecimal
+@@ -241,7 +245,12 @@
+             Ok(Ok(_)) if request_line.ends_with('\n') => {}
+             _ => continue,
+         }
+-        let outcome = parse_request_line(&request_line, expected_state);
++        let expected_path = if listener.local_addr()?.port() == WEB_REDIRECT_PORT {
++            WEB_PATH
++        } else {
++            REDIRECT_PATH
++        };
++        let outcome = parse_callback(&request_line, expected_state, expected_path);
+         let (status, body) = match &outcome {
+             Ok(_) => ("200 OK", success_page()),
+             Err(error) => ("400 Bad Request", failure_page(&error.to_string())),
+@@ -263,13 +272,27 @@
+     }
+ }
+ 
++#[cfg(test)]
+ fn parse_request_line(line: &str, expected_state: &str) -> Result<String> {
++    parse_callback(line, expected_state, REDIRECT_PATH)
++}
++
++#[test]
++fn resonara_callbacks_are_bound_to_the_grant() {
++    assert_eq!(Grant::playback().redirect_uri(), "http://127.0.0.1:8898/login");
++    let request = "GET /callback?code=abc&state=ok HTTP/1.1";
++    assert_eq!(parse_callback(request, "ok", WEB_PATH).unwrap(), "abc");
++    assert!(parse_callback(request, "ok", REDIRECT_PATH).is_err());
++    assert!(parse_callback(request, "old", WEB_PATH).is_err());
++}
++
++fn parse_callback(line: &str, expected_state: &str, expected_path: &str) -> Result<String> {
+     let target = line
+         .split_whitespace()
+         .nth(1)
+         .ok_or_else(|| anyhow!("malformed request"))?;
+     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+-    if path != REDIRECT_PATH {
++    if path != expected_path {
+         bail!("unexpected redirect path");
+     }
+     let mut code = None;
+@@ -706,7 +729,7 @@
+     /// the one the personal app's sign-in sends.
+     #[test]
+     fn the_redirect_uri_to_register_is_the_one_sign_in_uses() {
+-        assert_eq!(personal_redirect_uri(), "http://127.0.0.1:8989/login");
++        assert_eq!(personal_redirect_uri(), "http://127.0.0.1:43821/callback");
+         assert_eq!(
+             Grant::personal_web_api("id").unwrap().redirect_uri(),
+             personal_redirect_uri()
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -8566,7 +8566,7 @@
+         assert_eq!(worker.web_client_id.as_deref(), Some(id));
+         let received: Vec<_> = events.try_iter().collect();
+         assert!(received.iter().any(|event| matches!(event,
+-            Event::Auth(AuthStatus::Failed(message)) if message.contains("8989")
++            Event::Auth(AuthStatus::Failed(message)) if message.contains("43821")
+         )));
+         assert!(
+             !received
+@@ -9051,7 +9051,7 @@
+             worker.sign_in_source(ApiSource::Personal);
+             let received: Vec<_> = events.try_iter().collect();
+             assert!(received.iter().any(|event| matches!(event,
+-                Event::Auth(AuthStatus::Failed(message)) if message.contains("8989")
++                Event::Auth(AuthStatus::Failed(message)) if message.contains("43821")
+             )));
+             assert!(
+                 !received.iter().any(|event| matches!(
+--- a/src/ui/login.rs
++++ b/src/ui/login.rs
+@@ -121,6 +121,10 @@
+                         .auto_shrink([false, true])
+                         .show(ui, |ui| {
+                             ui.set_width(inner);
++                            if ui.link("Моя подборка  ·  YouTube").clicked() {
++                                crate::resonara::open();
++                            }
++                            ui.add_space(8.0);
+                             if steps {
+                                 ui.horizontal_top(|ui| {
+                                     ui.spacing_mut().item_spacing.x = 0.0;
+@@ -251,7 +255,7 @@
+             // app. An unknown Client ID was ruled out before the browser.
+             wrapped(
+                 ui,
+-                // Translators: {uri} is the address to add, http://127.0.0.1:8989/login.
++                // Translators: {uri} is the address to add, http://127.0.0.1:43821/callback.
+                 gettext(
+                     locale,
+                     "If Spotify says “Invalid redirect URI”, add {uri} to your registration exactly, save, and sign in again.",
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,6 +1,8 @@
+ //! Spotifast's internals, exposed so diagnostics and tests can reach them.
+ 
+ pub mod account_cache;
++pub mod resonara;
++pub mod resonara_update;
+ pub mod api;
+ pub mod app;
+ #[cfg(target_os = "linux")]
+--- a/src/spotifast.rs
++++ b/src/spotifast.rs
+@@ -5,5 +5,12 @@
+ mod entrypoint;
+ 
+ fn main() -> eframe::Result<()> {
++    if spotifast::resonara_update::applying() {
++        if let Err(error) = spotifast::resonara_update::apply() {
++            eprintln!("{error}");
++            std::process::exit(1);
++        }
++        return Ok(());
++    }
+     entrypoint::run()
+ }
+--- a/src/entrypoint.rs
++++ b/src/entrypoint.rs
+@@ -355,7 +355,10 @@
+     // First of all: `--apply-update <job>` makes this process the update
+     // helper, which installs and exits; otherwise the receipt and error an
+     // update relaunch carries are taken out of the arguments.
+-    let launch = fastframe_update::intercept(&spotifast::updates::CONFIG);
++    let mut launch = fastframe_update::intercept(&spotifast::updates::CONFIG);
++    if launch.arguments.get(1).is_some_and(|arg| arg == "--after-update") {
++        launch.arguments.remove(1);
++    }
+     // Before any output is listed or opened.
+     spotifast::sink::name_in_mixers();
+     // A MilkDrop child launch is a bare visualiser window, not the app: it has
+@@ -424,6 +427,19 @@
+             }
+             single_instance::Outcome::Surfaced => {
+                 log::info!("Spotifast is already running; asked it to show its window");
++                return Ok(());
++            }
++        }
++    } else {
++        None
++    };
++    // The updater waits for the running binary to exit before swapping it.
++    #[cfg(windows)]
++    let _install_guard = if guarded {
++        match spotifast::resonara_update::instance() {
++            Ok(lock) => Some(lock),
++            Err(error) => {
++                eprintln!("{error}");
+                 return Ok(());
+             }
+         }
+@@ -485,6 +501,7 @@
+         log::warn!("unable to set the Dock icon: {error}");
+     }
+     let mut settings = settings::Settings::load(&dirs.settings_file());
++    spotifast::resonara::configure(&mut settings, !dirs.settings_file().exists());
+     // An update an earlier run downloaded installs now, before anything
+     // opens, when it installs on its own. The helper relaunches the new
+     // version with this launch's link and options; it shows the window,
+@@ -897,7 +914,7 @@
+     #[cfg(target_os = "linux")]
+     let app_id = desktop_entry();
+     #[cfg(not(target_os = "linux"))]
+-    let app_id = "spotifast";
++    let app_id = "io.github.dima111212121.resonara";
+     let icon = if cfg!(target_os = "macos") {
+         // macOS takes the dock icon from the bundle's .icns, which is the
+         // 1024px drawing with the platform's rounding. Setting a window
+@@ -1062,7 +1079,7 @@
+         }
+         #[cfg(not(target_os = "linux"))]
+         {
+-            assert_eq!(main.viewport.app_id.as_deref(), Some("spotifast"));
++            assert_eq!(main.viewport.app_id.as_deref(), Some("io.github.dima111212121.resonara"));
+             assert_eq!(mini.viewport.app_id, main.viewport.app_id);
+             assert_eq!(main.persistence_path, None);
+         }
+@@ -1405,6 +1422,7 @@
+     fn draw(&mut self, ui: &mut egui::Ui) {
+         let app = &mut *self.app;
+         app.frame_ui(ui);
++        spotifast::resonara::overlay(app, ui.ctx());
+         if let Some(receipt) = app.update_receipt.take() {
+             std::thread::spawn(move || {
+                 if let Err(error) = receipt.acknowledge() {
+@@ -1562,6 +1580,8 @@
+     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+         let mut stalls = std::mem::take(&mut self.stalls);
+         stalls.ui(|| self.draw(ui));
++        #[cfg(windows)]
++        spotifast::resonara::sync_view(ui.ctx(), _frame);
+         self.stalls = stalls;
+     }
+ 
+@@ -1577,6 +1597,7 @@
+ 
+     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+         let app = &mut *self.app;
++        spotifast::resonara::close();
+         app.save_state();
+         app.flush_files();
+     }
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -15025,6 +15025,14 @@
+     }
+ 
+     fn check_for_updates(&mut self, manual: bool) {
++        // The Resonara release format and install hand-off are different.
++        if self.update_source.is_github() {
++            self.last_update_check = Some(Instant::now());
++            if manual {
++                crate::resonara::open_updates();
++            }
++            return;
++        }
+         if self.update_checking
+             || (self.offline && self.update_source.is_github())
+             || !matches!(
+--- a/src/ui/settings.rs
++++ b/src/ui/settings.rs
+@@ -2450,47 +2450,15 @@
+ 
+     let updates = gettext(locale, "Updates");
+     let update_checks = gettext(locale, "Automatic update checks");
+-    let update_automatically_label = gettext(locale, "Update automatically");
+-    let update_rows = [
+-        RowText::new(
+-            update_checks.clone(),
+-            gettext(
+-                locale,
+-                "Checks GitHub once a day. No personal data is sent.",
+-            ),
+-        ),
+-        RowText::new(
+-            update_automatically_label.clone(),
+-            gettext(
+-                locale,
+-                "Downloads new releases in the background and installs them the next time Spotifast starts.",
+-            ),
+-        ),
+-    ];
++    let update_rows = [RowText::new(
++        update_checks.clone(),
++        "GitHub Releases · Resonara · Проверять каждые 6 часов",
++    )];
+     if section_matches(&needle, &updates, &update_rows) {
+         any_visible = true;
+         section(ui, &palette, &updates, |ui| {
+             filtered_row(ui, &palette, &needle, &updates, &update_rows[0], |ui| {
+-                if widgets::switch(
+-                    ui,
+-                    &palette,
+-                    &update_checks,
+-                    &mut app.settings.check_for_updates,
+-                )
+-                .changed()
+-                {
+-                    changed = true;
+-                }
+-            });
+-            filtered_row(ui, &palette, &needle, &updates, &update_rows[1], |ui| {
+-                if widgets::switch(
+-                    ui,
+-                    &palette,
+-                    &update_automatically_label,
+-                    &mut app.settings.update_automatically,
+-                )
+-                .changed()
+-                {
++                if widgets::switch(ui, &palette, &update_checks, &mut app.settings.check_for_updates).changed() {
+                     changed = true;
+                 }
+             });
+--- a/src/ui/sidebar.rs
++++ b/src/ui/sidebar.rs
+@@ -1046,6 +1046,9 @@
+     .clicked()
+     {
+         app.actions.push(Action::FocusSearch);
++    }
++    if nav_row(ui, &palette, Icon::Music, "Моя подборка", crate::resonara::is_open()).clicked() {
++        crate::resonara::open();
+     }
+     ui.add_space(10.0);
+     ui.painter().hline(
+--- a/src/ui/search.rs
++++ b/src/ui/search.rs
+@@ -14,6 +14,7 @@
+ 
+ pub fn show(app: &mut App, ui: &mut egui::Ui) {
+     let palette = app.palette;
++    crate::resonara::suggest(app, ui);
+     if app.search.committed.is_empty() && app.search.typed_at.is_none() {
+         recent(app, ui);
+         return;
+--- a/src/ui/mod.rs
++++ b/src/ui/mod.rs
+@@ -40,7 +40,9 @@
+ pub fn show(app: &mut App, ui: &mut egui::Ui) {
+     let ctx = ui.ctx().clone();
+     let ctx = &ctx;
+-    keys::handle(app, ctx);
++    if !crate::resonara::is_open() {
++        keys::handle(app, ctx);
++    }
+     for path in winamp::dropped_skins(ctx) {
+         app.actions.push(Action::InstallSkin(path));
+     }
+--- a/src/theme.rs
++++ b/src/theme.rs
+@@ -42,17 +42,17 @@
+     pub fn dark() -> Self {
+         Self {
+             dark: true,
+-            window: Color32::from_rgb(0x0f, 0x11, 0x14),
+-            panel: Color32::from_rgb(0x15, 0x18, 0x1c),
+-            surface: Color32::from_rgb(0x1d, 0x21, 0x27),
+-            surface_hover: Color32::from_rgb(0x26, 0x2b, 0x33),
+-            surface_active: Color32::from_rgb(0x2f, 0x35, 0x3f),
++            window: Color32::from_rgb(0x10, 0x10, 0x11),
++            panel: Color32::from_rgb(0x19, 0x19, 0x1b),
++            surface: Color32::from_rgb(0x22, 0x21, 0x22),
++            surface_hover: Color32::from_rgb(0x30, 0x2c, 0x2c),
++            surface_active: Color32::from_rgb(0x43, 0x33, 0x2e),
+             outline: Color32::from_rgb(0x2a, 0x30, 0x38),
+             text: Color32::from_rgb(0xf2, 0xf4, 0xf6),
+             secondary: Color32::from_rgb(0xa9, 0xb1, 0xbc),
+             dim: Color32::from_rgb(0x6e, 0x77, 0x84),
+-            accent: Color32::from_rgb(0x1e, 0xd7, 0x60),
+-            accent_hover: Color32::from_rgb(0x3c, 0xe8, 0x7a),
++            accent: Color32::from_rgb(0xff, 0x81, 0x57),
++            accent_hover: Color32::from_rgb(0xff, 0x9c, 0x7b),
+             on_accent: Color32::from_rgb(0x0a, 0x14, 0x0e),
+             danger: Color32::from_rgb(0xf5, 0x71, 0x7f),
+             warning: Color32::from_rgb(0xf2, 0xb8, 0x5c),
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -266,7 +266,7 @@
+ /// set a little left of its box so it looks centred. `polished` adds the
+ /// darker rim, the lit face and the bright edge between them.
+ fn mark_rgba(size: usize, polished: bool) -> Vec<u8> {
+-    const GREEN: [f32; 3] = [30.0, 215.0, 96.0];
++    const GREEN: [f32; 3] = [255.0, 129.0, 87.0];
+     const INK: [f32; 3] = [11.0, 14.0, 12.0];
+     let mut rgba = vec![0u8; size * size * 4];
+     // The disc keeps two pixels of margin, so its edge is never clipped.
+@@ -283,12 +283,12 @@
+                 continue;
+             }
+             let mut colour = if polished {
+-                let rim = mix([24.0, 192.0, 85.0], [12.0, 138.0, 58.0], (v - 2.0) / 124.0);
++                let rim = mix([224.0, 95.0, 60.0], [144.0, 54.0, 44.0], (v - 2.0) / 124.0);
+                 let lit = (v - 8.0) / 112.0;
+                 let face = if lit < 0.55 {
+-                    mix([92.0, 240.0, 149.0], GREEN, lit / 0.55)
++                    mix([255.0, 175.0, 134.0], GREEN, lit / 0.55)
+                 } else {
+-                    mix(GREEN, [21.0, 182.0, 80.0], (lit - 0.55) / 0.45)
++                    mix(GREEN, [235.0, 98.0, 69.0], (lit - 0.55) / 0.45)
+                 };
+                 let on_face = ((54.4 - distance) * unit + 0.5).clamp(0.0, 1.0);
+                 let mut colour = mix(rim, face, on_face);
+@@ -296,9 +296,9 @@
+                 // the top, shaded at the bottom.
+                 let edge = (1.0 - (distance - 55.0).abs() / 0.9).clamp(0.0, 1.0);
+                 let (tone, strength) = if lit < 0.5 {
+-                    ([217.0, 255.0, 232.0], 1.0 - 1.3 * lit)
++                    ([255.0, 229.0, 208.0], 1.0 - 1.3 * lit)
+                 } else {
+-                    ([10.0, 110.0, 46.0], 0.35 + 1.1 * (lit - 0.5))
++                    ([140.0, 54.0, 34.0], 0.35 + 1.1 * (lit - 0.5))
+                 };
+                 colour = mix(colour, tone, edge * strength.clamp(0.0, 1.0));
+                 colour
+--- a/src/ui/soloist.rs
++++ b/src/ui/soloist.rs
+@@ -142,7 +142,7 @@
+                         let offered =
+                             matches!(app.soloist_status, Status::Failed(Failure::BadBuild))
+                                 && app.soloist_retry_at.is_none();
+-                        if !offered
++                        if !offered && app.soloist_onboarding != SoloistOnboarding::Welcome
+                             && theme::link(
+                                 ui,
+                                 gettext(locale, "Use the built-in player"),
+@@ -312,29 +312,15 @@
+     badge(ui, &palette, theme::Icon::Headphones, palette.accent);
+     ui.add_space(16.0);
+     heading(
+-        ui,
+-        &palette,
+-        &gettext(locale, "Listen with Spotify Soloist"),
+-        &gettext(
+-            locale,
+-            "Spotify's own player, running on this computer. Spotifast sets it up and keeps it updated.",
+-        ),
++        ui, &palette, "Resonara",
++        "Слушайте на этом компьютере. Подтвердите доступ к воспроизведению в том же аккаунте Spotify.",
+     );
+     ui.add_space(20.0);
+-    left_aligned(ui, |ui| {
+-        for (number, text) in [
+-            gettext(locale, "Get your personal key from Spotify."),
+-            gettext(locale, "Spotifast downloads the player."),
+-            gettext(locale, "Choose it once in the Spotify app."),
+-        ]
+-        .iter()
+-        .enumerate()
+-        {
+-            super::login::step(ui, &palette, number + 1, text, |_| {});
+-        }
+-    });
++    if super::login::big_button(ui, app, &gettext(locale, "Use the built-in player")) {
++        app.actions.push(Action::UseBuiltInPlayer);
++    }
+     ui.add_space(16.0);
+-    if super::login::big_button(ui, app, &gettext(locale, "Set up Soloist")) {
++    if theme::link(ui, gettext(locale, "Set up Soloist"), theme::medium(13.0), palette.secondary).clicked() {
+         app.actions.push(Action::StartSoloistSetup);
+     }
+     ui.add_space(12.0);
