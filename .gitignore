@@ -12,3 +12,7 @@
 .vscode/
 .DS_Store
 /spotify-client-id.txt
+
+/.work/
+/classic/target/
+**/__pycache__/

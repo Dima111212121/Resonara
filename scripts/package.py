@@ -10,7 +10,7 @@ import tomllib
 from zipfile import ZipFile, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parent.parent
-os.chdir(ROOT)
+os.chdir(ROOT / '.work')
 version = tomllib.loads(Path('Cargo.toml').read_text(encoding='utf-8'))['package']['version']
 platform = sys.argv[1] if len(sys.argv) > 1 else 'x86_64-pc-windows-msvc'
 metadata = json.loads(subprocess.check_output([
@@ -39,10 +39,10 @@ for package in metadata['packages']:
                 notices.extend([file.name, file.read_text(encoding='utf-8',errors='replace')])
 
 with ZipFile(bundle, 'w', compression=ZIP_DEFLATED, compresslevel=9) as archive:
-    for name in ['resonara.exe', 'connect_check.exe']:
+    for name in ['resonara.exe']:
         archive.write(build / name, name)
-    for name in ['LICENSE', 'README.md', 'docs/Services.md', 'docs/Tests.md', 'docs/Spotify.md', 'docs/Updates.md', 'docs/ThirdParty.txt']:
-        archive.write(name)
+    for name in ['LICENSE', 'README.md', 'native/LICENSE-Spotifast']:
+        archive.write(ROOT / name, name)
     archive.writestr('docs/Crates.txt', '\n'.join(notices))
 with ZipFile(bundle) as archive:
     assert archive.testzip() is None

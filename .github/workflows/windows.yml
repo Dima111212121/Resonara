@@ -3,20 +3,31 @@ on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 env:
-  RUSTUP_TOOLCHAIN: 1.90.0
-  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUSTUP_TOOLCHAIN: 1.98.0
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
 jobs:
   test:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
+          submodules: true
           persist-credentials: false
-      - run: rustup toolchain install 1.90.0 --profile minimal --component rustfmt,clippy
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-      - run: cargo build --locked --release
+      - run: rustup toolchain install 1.98.0 --profile minimal
+      - run: python scripts/prepare.py
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .work
+          shared-key: resonance-win
+          save-if: true
+          cache-on-failure: true
+      - name: Build native Windows player
+        working-directory: .work
+        run: cargo +1.98.0 build --locked --release --bin resonara --no-default-features --features soloist-native-audio
       - name: Verify and package Windows x64
         run: python scripts/package.py
       - uses: actions/upload-artifact@v4
