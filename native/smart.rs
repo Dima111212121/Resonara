@@ -76,28 +76,27 @@ fn mix<'a>(items: &[TableItem], pool: impl Iterator<Item = &'a Track>) -> Mix {
     }
     result
 }
-fn clock(ms: u64) -> String {
-    if ms < 60000 {
-        format!("{} сек.", ms / 1000)
-    } else {
-        format!("{} ч. {:02} мин.", ms / 3600000, ms / 60000 % 60)
-    }
-}
-#[allow(clippy::too_many_arguments)]
-pub fn playlist_info(
+/// Count playlist rows, including a repeated recording at every position.
+/// Never count the followers of this playlist as liked songs.
+pub fn playlist_stats(
     app: &mut App,
-    ui: &mut egui::Ui,
+    ui: &egui::Ui,
     items: &[TableItem],
     id: &str,
-    total: u32,
-    duration: u64,
-    complete: bool,
     revision: u64,
     generation: u64,
-) {
-    let p = app.palette;
-    let cache_id = egui::Id::unique("resonara-liked-count");
+    complete: bool,
+) -> String {
     let liked = &app.library.liked;
+    if app.network_reachable
+        && liked.loaded_once
+        && liked.can_load_more()
+        && liked.error.is_none()
+        && !items.is_empty()
+    {
+        app.actions.push(Action::LoadMore(Page::LikedSongs));
+    }
+    let cache_id = egui::Id::unique("resonara-liked-count");
     let stamp = egui::Id::unique((
         app.user_id(),
         id,
@@ -106,27 +105,38 @@ pub fn playlist_info(
         liked.revision,
         liked.items.len(),
         app.saved.len(),
+        app.resonara_save_revision,
         items.len(),
     ));
-    let count=ui.data(|d| d.get_temp::<(egui::Id,usize)>(cache_id)).filter(|(k,_)|*k==stamp).map(|v|v.1).unwrap_or_else(||{
-        let mut keys=HashSet::new();
-        for s in &liked.items { keys.insert(key(&s.track)); }
-        let count=items.iter().filter(|(i,_,_)|matches!(i,PlayableItem::Track(t) if app.is_saved(&t.uri).unwrap_or_else(|| keys.contains(&key(t))))).count();
-        ui.data_mut(|d|d.insert_temp(cache_id,(stamp,count))); count
-    });
-    let time = clock(duration);
-    let summary = if complete {
-        time
-    } else {
-        format!("{} из {}  ·  {}", items.len(), total, time)
-    };
-    let fraction = if !liked.loaded_once && !liked.loading {
-        "нет данных".into()
+    let count = ui
+        .data(|d| d.get_temp::<(egui::Id, usize)>(cache_id))
+        .filter(|(k, _)| *k == stamp)
+        .map(|v| v.1)
+        .unwrap_or_else(|| {
+            let keys: HashSet<_> = liked.items.iter().map(|s| key(&s.track)).collect();
+            let count = items
+                .iter()
+                .filter(|(i, _, _)| {
+                    matches!(i, PlayableItem::Track(t)
+                if app.is_saved(&t.uri).unwrap_or_else(|| keys.contains(&key(t))))
+                })
+                .count();
+            ui.data_mut(|d| d.insert_temp(cache_id, (stamp, count)));
+            count
+        });
+    if complete && items.is_empty() {
+        "0 в любимых".into()
+    } else if !liked.loaded_once && !liked.loading {
+        "Любимые недоступны".into()
     } else if !liked.is_complete() || !complete {
-        format!("≥ {count}")
+        format!("≥ {count} в любимых")
     } else {
-        count.to_string()
-    };
+        format!("{count} в любимых")
+    }
+}
+
+pub fn playlist_info(app: &mut App, ui: &mut egui::Ui, items: &[TableItem], id: &str) {
+    let p = app.palette;
     let feedback = egui::Id::unique("resonara-mix-feedback").with(id);
     ui.horizontal_wrapped(|ui|{
         let available=app.network_reachable && !items.is_empty();
@@ -147,12 +157,6 @@ pub fn playlist_info(
             };
             ui.data_mut(|d|d.insert_temp(feedback,msg));
         }
-        ui.add_space(5.);
-        theme::icon(ui,Icon::Clock,15.,p.secondary);
-        theme::text(ui,summary,theme::medium(13.),p.secondary);
-        ui.add_space(5.);
-        theme::icon(ui,Icon::HeartFilled,15.,p.accent);
-        theme::text(ui,format!("В любимых  {fraction}"),theme::medium(13.),p.text);
     });
     if let Some(text) = ui.data(|d| d.get_temp::<String>(feedback)) {
         ui.horizontal(|ui| {
@@ -188,6 +192,5 @@ mod tests {
             assert_eq!(pos % 4 == 3, n >= 19);
         }
         assert!(mix(&items, pool[..18].iter()).suggestions.is_empty());
-        assert_eq!(clock(596100000), "165 ч. 35 мин.");
     }
 }

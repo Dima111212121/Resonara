@@ -194,9 +194,10 @@ fn run(
             sink.play();
         }
         let mut status = state.lock().unwrap();
-        let refresh = first || !paused || paused != status.paused;
+        let position = sink.get_pos().as_millis() as u32;
+        let refresh = first || !paused || paused != status.paused || position != status.position;
         *status = Status {
-            position: sink.get_pos().as_millis() as u32,
+            position,
             length,
             paused,
             ready: true,

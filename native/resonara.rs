@@ -93,7 +93,10 @@ mod community;
 #[path = "smart.rs"]
 mod smart;
 use audio::{Command, Session};
-pub use smart::playlist_info;
+pub use smart::{playlist_info, playlist_stats};
+#[cfg(windows)]
+#[path = "shortcut.rs"]
+pub mod shortcut;
 
 #[derive(Default, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Song {
@@ -361,6 +364,10 @@ impl Shelf {
             if let Some(i) = matched
                 && let Some(s) = self.files.get_mut(i)
             {
+                // A repaired path replaces the audio source as well as the row.
+                if self.session.as_ref().is_some_and(|now| now.song == *s) {
+                    self.session = None;
+                }
                 s.file = song.file;
                 s.duration = song.duration;
             } else if !self.files.iter().any(|s| s.file == song.file) {
@@ -385,17 +392,27 @@ impl Shelf {
         self.session = Some(Session::start(song, self.volume, self.repeat, ctx));
     }
     fn step(&mut self, ctx: &egui::Context, next: bool) {
-        let Some(current) = self.session.as_ref() else {
+        let Some(current) = self.session.take() else {
             return;
         };
-        let songs: Vec<_> = self.files.iter().filter(|s| s.file.is_some()).collect();
-        let Some(i) = songs.iter().position(|s| s.file == current.song.file) else {
-            return;
-        };
-        let n = if next { i + 1 } else { i.saturating_sub(1) };
-        self.session = songs
-            .get(n)
-            .map(|s| Session::start((*s).clone(), self.volume, self.repeat, ctx));
+        // Taking the session also releases a completed community track or an
+        // unlinked file. Those tracks have no automatic successor.
+        let successor = self.neighbour(&current.song, next).cloned();
+        drop(current);
+        self.session = successor.map(|song| Session::start(song, self.volume, self.repeat, ctx));
+    }
+    fn neighbour(&self, current: &Song, next: bool) -> Option<&Song> {
+        current.file.as_ref()?;
+        let index = self.files.iter().position(|s| s == current)?;
+        if next {
+            self.files[index + 1..].iter().find(|s| s.file.is_some())
+        } else {
+            self.files[..index]
+                .iter()
+                .rev()
+                .find(|s| s.file.is_some())
+                .or_else(|| self.files.get(index))
+        }
     }
     fn act(&mut self, action: &Action, ctx: &egui::Context) -> bool {
         let Some(session) = &self.session else {
@@ -418,14 +435,14 @@ impl Shelf {
             | Action::PreviewVolume(_)
             | Action::VolumeBy(_)
             | Action::ToggleMute => {
+                if self.volume > 0 {
+                    self.unmute = self.volume;
+                }
                 self.volume = match action {
                     Action::SetVolume(v) | Action::PreviewVolume(v) => (*v).min(100),
                     Action::VolumeBy(d) => self.volume.saturating_add_signed(*d).min(100),
                     _ if self.volume == 0 => self.unmute.max(1),
-                    _ => {
-                        self.unmute = self.volume;
-                        0
-                    }
+                    _ => 0,
                 };
                 session.send(Command::Volume(self.volume));
             }
@@ -651,6 +668,11 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                 vec2((header.right() - x - 12.).max(5.), height),
             )
         };
+        let selected = if s.show_shared { &s.shared } else { &s.files };
+        let first = selected
+            .iter()
+            .find(|f| (f.file.is_some() || f.remote.is_some()) && f.matches(&s.filter))
+            .cloned();
         let total = s.files.iter().filter(|t| t.file.is_some()).count();
         let duration = s
             .files
@@ -677,17 +699,21 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         cell(
             ui,
             text(h * 0.69, 22.),
-            &format!(
-                "На компьютере  ·  {total}  ·  {}",
-                crate::util::format_total_ms(app.locale, duration)
-            ),
+            &if s.show_shared {
+                format!("От участников  ·  {}", s.shared.len())
+            } else {
+                format!(
+                    "На компьютере  ·  {total}  ·  {}",
+                    crate::util::format_total_ms(app.locale, duration)
+                )
+            },
             13.,
             p.secondary,
             false,
         );
         ui.add_space(32.);
         ui.horizontal_wrapped(|ui| {
-            if let Some(first) = s.files.iter().find(|f| f.file.is_some()).cloned()
+            if let Some(first) = first
                 && theme::circle_button(
                     ui,
                     Icon::PlayFilled,
@@ -1311,6 +1337,29 @@ pub fn player_bar(app: &mut App, ui: &mut egui::Ui) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn local_order_skips_placeholders_and_ends_after_the_last_file() {
+        let a = Song {
+            file: Some("a.wav".into()),
+            ..Default::default()
+        };
+        let b = Song {
+            file: Some("b.wav".into()),
+            ..Default::default()
+        };
+        let shared = Song {
+            remote: Some("shared".into()),
+            ..Default::default()
+        };
+        let shelf = Shelf {
+            files: vec![a.clone(), Song::pinned(), b.clone()],
+            ..Default::default()
+        };
+        assert_eq!(shelf.neighbour(&a, true), Some(&b));
+        assert_eq!(shelf.neighbour(&b, false), Some(&a));
+        assert_eq!(shelf.neighbour(&b, true), None);
+        assert_eq!(shelf.neighbour(&shared, true), None);
+    }
+    #[test]
     fn searchable_without_spotify_or_remote_video() {
         let pin = Song::pinned();
         assert!(!pin.matches("unrelated"));
@@ -1457,5 +1506,117 @@ mod player_ui_verification {
             click(&ctx, &mut app, size, "Ко входу");
             assert!(!is_open());
         }
+    }
+}
+#[cfg(test)]
+mod playlist_counts {
+    use super::*;
+    use crate::{
+        api::models::{PlayableItem, PlaylistItem, SavedTrack, Track},
+        app::AppOptions,
+        backend::Waker,
+        paths::AppDirs,
+    };
+    #[test]
+    fn large_playlist_and_liked_count() {
+        let root = std::env::temp_dir().join(format!("resonara-stats-{}", std::process::id()));
+        let mut settings = Settings::default();
+        configure(&mut settings, true);
+        settings.language = crate::settings::LanguageChoice::Locale(crate::i18n::Locale::Russian);
+        let mut app = App::new(
+            &Waker::default(),
+            AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            settings,
+            AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+                autostart: false,
+            },
+        );
+        crate::demo::populate(&mut app);
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.enable_accesskit();
+        app.apply(Action::Open(Page::Playlist("pl1".into())), &ctx);
+        let page = app.playlist_pages.get_mut("pl1").unwrap();
+        page.items.items.clear();
+        page.items.revision += 1;
+        page.items.total = Some(3859);
+        page.items.next_offset = None;
+        page.items.loaded_once = true;
+        app.library.liked.items.clear();
+        app.library.liked.revision += 1;
+        app.library.liked.total = Some(12);
+        app.library.liked.next_offset = None;
+        app.library.liked.loaded_once = true;
+        for i in 0..3859 {
+            let song = Track {
+                name: format!("Test {i}"),
+                uri: format!("spotify:track:test{i}"),
+                duration_ms: 596100000 / 3859 + u32::from(i < (596100000 % 3859)),
+                ..Default::default()
+            };
+            if i < 12 {
+                app.library.liked.items.push(SavedTrack {
+                    added_at: None,
+                    track: song.clone(),
+                });
+            }
+            page.items.items.push(PlaylistItem {
+                added_by: None,
+                added_at: None,
+                is_local: false,
+                item: Some(PlayableItem::Track(song)),
+                track: None,
+            });
+        }
+        let rendered = |app: &mut App| {
+            let mut labels = String::new();
+            for _ in 0..3 {
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1080., 710.));
+                let mut result = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| app.frame_ui(ui),
+                );
+                result.textures_delta.clear();
+                labels.clear();
+                for (_, n) in result.platform_output.accesskit_update.unwrap().nodes {
+                    for text in [n.label(), n.value()].into_iter().flatten() {
+                        labels.push_str(text);
+                        labels.push('|');
+                    }
+                }
+            }
+            labels
+        };
+        let labels = rendered(&mut app);
+        assert!(
+            labels.contains("3 859 треков")
+                && labels.contains("165 ч 35 мин")
+                && labels.contains("12 в любимых")
+        );
+        app.library.liked.items.pop();
+        app.library.liked.revision += 1;
+        let labels = rendered(&mut app);
+        assert!(labels.contains("11 в любимых"));
+        let page = app.playlist_pages.get_mut("pl1").unwrap();
+        page.items.items.truncate(100);
+        page.items.revision += 1;
+        page.items.next_offset = Some(100);
+        page.items.loading = true;
+        let labels = rendered(&mut app);
+        assert!(
+            labels.contains("≥ 11 в любимых")
+                && labels.contains("за 100 из 3859")
+                && !labels.contains("165 ч 35 мин")
+        );
     }
 }

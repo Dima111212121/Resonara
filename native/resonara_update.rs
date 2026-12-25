@@ -339,6 +339,8 @@ pub fn startup_ack() {
         .nth(1)
         .is_some_and(|s| s == "--after-update")
     {
+        #[cfg(windows)]
+        crate::resonara::shortcut::notify_exe();
         if let Ok(dir) = directory(BINARY) {
             if let Ok(mut f) = File::create_new(dir.join(".resonara-ready")) {
                 let _ = f.write_all(CURRENT.as_bytes());

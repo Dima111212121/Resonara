@@ -101,44 +101,5 @@ jobs:
           if [[ "$version" == *-* ]]; then extra+=(--prerelease); fi
           gh release create "v$version" --target "$GITHUB_SHA" --title "Resonara $version" \
             "${extra[@]}" --generate-notes \
-            --notes "Alpha 7.1 для Windows x64. Новая иконка, страница «Моя подборка», файлы без YouTube, пользовательский поиск и умное перемешивание. Улучшены контраст шапки, заголовок окна и перемотка общих записей. Обновитесь из настроек или распакуйте ZIP и запустите resonara.exe. У старых записей нажмите «Выбрать файл». Сборка без подписи Authenticode." \
+            --notes "Alpha 7.2 для Windows x64. В плейлисте вместе показаны число треков, избранные и полная длительность. Догружаются любимые песни. Исправлены выбор источника в «Моей подборке», завершение общих треков, перемотка на паузе и возврат громкости. Для ярлыка откройте «Настройки» → «Обновления» → «Обновить ярлык». У старых записей выберите аудиофайл с ПК. Сборка без подписи Authenticode." \
             "${zip[0]}" resonara-windows-x64.exe SHA256SUMS.txt
-
-  organize-archive:
-    if: >-
-      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      github.repository == 'Dima111212121/Resonara' &&
-      startsWith(github.event.head_commit.message, 'release: v0.2.0-alpha.7.1')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - name: Correct the obsolete playback note on the Alpha 6 release
-        run: |
-          set -euo pipefail
-          gh api "repos/$GH_REPO/releases/tags/v0.2.0-alpha.6" > release.json
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-          r = json.loads(Path("release.json").read_text())
-          assert r["id"] == 495141887 and r["tag_name"] == "v0.2.0-alpha.6"
-          old = "В разделе «Моя подборка» есть Libera Me From Hell с повтором через YouTube."
-          new = "В этой версии встроенное видео в «Моей подборке» может выдавать ошибку 153. Для локальных файлов обновитесь до Alpha 7 через настройки."
-          if old in r["body"]:
-              Path("edit.json").write_text(json.dumps({"body": r["body"].replace(old, new)}))
-          PY
-          if test -f edit.json; then
-            gh api -X PATCH "repos/$GH_REPO/releases/495141887" --input edit.json --silent
-          fi
-      - name: File the merged Alpha 6 migration under archive
-        run: |
-          set -euo pipefail
-          merged=2ee03b1881fa4577fe4833f076443c65c67d7547
-          gh api "repos/$GH_REPO/branches?per_page=100" > branches.json
-          old=$(jq -r --arg sha "$merged" '[.[] | select(.commit.sha==$sha and .name!="main" and .protected==false)] | if length==1 then .[0].name else "" end' branches.json)
-          if [[ -z "$old" || "$old" == archive/* ]]; then exit 0; fi
-          test "$(gh api "repos/$GH_REPO/compare/$merged...main" --jq .merge_base_commit.sha)" = "$merged"
-          gh api -X POST "repos/$GH_REPO/branches/$old/rename" -f new_name=archive/alpha-6-migration --jq .name

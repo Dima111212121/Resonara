@@ -22,7 +22,34 @@
              println!("cargo:rerun-if-env-changed=VCPKG_INSTALLATION_ROOT");
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -3981,7 +3981,7 @@
+@@ -714,6 +714,7 @@
+     pub history_index: usize,
+ 
+     pub saved: HashMap<String, bool>,
++    pub(crate) resonara_save_revision: u64,
+     saved_pending: HashSet<String>,
+     /// Spotify may expose one recording under several market-specific track
+     /// URIs. Map those URIs to the recording identity returned by the API.
+@@ -1497,6 +1498,7 @@
+             history: vec![first_page],
+             history_index: 0,
+             saved: HashMap::new(),
++            resonara_save_revision: 0,
+             saved_pending: HashSet::new(),
+             track_recordings: HashMap::new(),
+             recording_uris: HashMap::new(),
+@@ -2043,7 +2045,9 @@
+     }
+ 
+     fn set_saved_state(&mut self, uri: String, saved: bool) {
+-        self.saved.insert(uri.clone(), saved);
++        if self.saved.insert(uri.clone(), saved) != Some(saved) {
++            self.resonara_save_revision = self.resonara_save_revision.wrapping_add(1);
++        }
+         let Some(key) = self.track_recordings.get(&uri).cloned() else {
+             return;
+         };
+@@ -3981,7 +3985,7 @@
                      self.refresh_queue(true);
                  }
              }
@@ -31,7 +58,7 @@
          }
      }
  
-@@ -6991,6 +6991,7 @@
+@@ -6991,6 +6995,7 @@
                      self.refresh_queue(true);
                  }
              }
@@ -39,7 +66,7 @@
              Page::Settings => self.refresh_autostart(),
          }
      }
-@@ -11770,6 +11771,16 @@
+@@ -11770,6 +11775,16 @@
          self.resume_load = expected;
      }
  
@@ -56,7 +83,7 @@
      fn toggle_play(&mut self) {
          let playing = self.now_playing().map(|now| now.playing);
          match self.target() {
-@@ -13220,6 +13231,7 @@
+@@ -13220,6 +13235,7 @@
      /// Apply one queued UI action after drawing, updating optimistic local state
      /// and scheduling any backend work or preference persistence it requires.
      pub(crate) fn apply(&mut self, action: Action, ctx: &egui::Context) {
@@ -64,7 +91,7 @@
          // Covers buttons, row double-clicks, keyboard/media shortcuts and IPC
          // before any optimistic state or queued request can change.
          let held = self.soloist_recovering()
-@@ -15025,6 +15037,14 @@
+@@ -15025,6 +15041,14 @@
      }
  
      fn check_for_updates(&mut self, manual: bool) {
@@ -79,7 +106,7 @@
          if self.update_checking
              || (self.offline && self.update_source.is_github())
              || !matches!(
-@@ -15731,11 +15751,11 @@
+@@ -15731,11 +15755,11 @@
  
      /// Keeps the current track in the window and taskbar title (#94).
      fn sync_window_title(&mut self, ctx: &egui::Context) {
@@ -93,7 +120,7 @@
          if title != self.window_title {
              ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
              self.window_title = title;
-@@ -16001,7 +16021,7 @@
+@@ -16001,7 +16025,7 @@
  }
  
  impl App {
@@ -380,10 +407,27 @@
      if !app.playlist_pages.contains_key(id) {
          app.ensure_loaded(Page::Playlist(id.to_string()));
      }
-@@ -2883,6 +2884,12 @@
-                 song_count(app.locale, count)
-             };
-             byline.push((count_text, None));
+@@ -2877,12 +2878,24 @@
+                     .collect();
+                 byline.push((contributors_text(app.locale, &named, others.len()), None));
+             }
+-            let count_text = if page.items.is_complete() {
+-                songs_and_duration(app.locale, count, duration_ms)
++            let complete = page.items.is_complete();
++            let likes = crate::resonara::playlist_stats(app, ui, &items, id,
++                page.items.revision, page.generation, complete);
++            let total = song_count(app.locale, count).replace(',', " ");
++            let length = util::format_total_ms(app.locale, duration_ms);
++            byline.push((total, None));
++            byline.push((likes, None));
++            byline.push((if complete {
++                length
+             } else {
+-                song_count(app.locale, count)
+-            };
+-            byline.push((count_text, None));
++                format!("{length} за {} из {count}", items.len())
++            }, None));
 +            if page.items.base_offset == 0 && page.items.can_load_more()
 +                && page.items.error.is_none() && page.items.loaded_once && app.network_reachable
 +                && page.pending_writes == 0 && page.optimistic_snapshot.is_none()
@@ -393,12 +437,11 @@
              let images = hero_images(
                  &playlist.images,
                  preview
-@@ -2929,6 +2936,8 @@
+@@ -2929,6 +2942,7 @@
              } else {
                  actions_row(app, ui, actions, Some(&mut page.filter));
              }
-+            crate::resonara::playlist_info(app, ui, &items, id, count, duration_ms,
-+                page.items.is_complete(), page.items.revision, page.generation);
++            crate::resonara::playlist_info(app, ui, &items, id);
              if page.items.base_offset > 0 && !page.filter.trim().is_empty() {
                  app.actions
                      .push(Action::LoadMore(Page::Playlist(id.to_string())));
@@ -508,12 +551,12 @@
          return;
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
-@@ -2450,47 +2450,15 @@
+@@ -2450,49 +2450,22 @@
  
      let updates = gettext(locale, "Updates");
      let update_checks = gettext(locale, "Automatic update checks");
 -    let update_automatically_label = gettext(locale, "Update automatically");
--    let update_rows = [
+     let update_rows = [
 -        RowText::new(
 -            update_checks.clone(),
 -            gettext(
@@ -528,11 +571,10 @@
 -                "Downloads new releases in the background and installs them the next time Resonara starts.",
 -            ),
 -        ),
--    ];
-+    let update_rows = [RowText::new(
-+        update_checks.clone(),
-+        "GitHub Releases · Resonara · Проверять каждые 6 часов",
-+    )];
++        RowText::new(update_checks.clone(), "GitHub Releases · Resonara · Проверять каждые 6 часов"),
++        #[cfg(windows)]
++        RowText::new("Ярлык в меню «Пуск»", "Создать или обновить ярлык Resonara для текущей папки и обновить значок на рабочем столе."),
+     ];
      if section_matches(&needle, &updates, &update_rows) {
          any_visible = true;
          section(ui, &palette, &updates, |ui| {
@@ -545,10 +587,12 @@
 -                )
 -                .changed()
 -                {
--                    changed = true;
--                }
--            });
--            filtered_row(ui, &palette, &needle, &updates, &update_rows[1], |ui| {
++                if widgets::switch(ui, &palette, &update_checks, &mut app.settings.check_for_updates).changed() {
+                     changed = true;
+                 }
+             });
++            #[cfg(windows)]
+             filtered_row(ui, &palette, &needle, &updates, &update_rows[1], |ui| {
 -                if widgets::switch(
 -                    ui,
 -                    &palette,
@@ -557,10 +601,12 @@
 -                )
 -                .changed()
 -                {
-+                if widgets::switch(ui, &palette, &update_checks, &mut app.settings.check_for_updates).changed() {
-                     changed = true;
-                 }
+-                    changed = true;
+-                }
++                crate::resonara::shortcut::button(ui, &palette);
              });
+         });
+     }
 --- a/src/ui/sidebar.rs
 +++ b/src/ui/sidebar.rs
 @@ -1002,7 +1002,11 @@
