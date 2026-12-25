@@ -100,7 +100,12 @@ fn attach(sink: &Sink, song: &Song, data: &Option<Arc<[u8]>>) -> Result<u32, Str
     }
     let bad = "Не удалось прочитать аудио. Выберите другой файл.";
     if let Some(bytes) = data {
-        let source = rodio::Decoder::try_from(Cursor::new(bytes.clone())).map_err(|_| bad)?;
+        let source = rodio::Decoder::builder()
+            .with_data(Cursor::new(bytes.clone()))
+            .with_byte_len(bytes.len() as u64)
+            .with_seekable(true)
+            .build()
+            .map_err(|_| bad)?;
         Ok(append(sink, source))
     } else {
         let path = song.file.as_ref().ok_or("Сначала выберите аудиофайл.")?;

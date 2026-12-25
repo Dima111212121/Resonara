@@ -207,6 +207,16 @@ thread_local! {
     static SHELF:RefCell<Shelf>=RefCell::new(Shelf{volume:70,..Default::default()});
     static UPDATES:RefCell<Manager>=RefCell::new(Manager::default());
 }
+pub fn window_title() -> Option<String> {
+    SHELF.with_borrow(|s| {
+        let session = s.session.as_ref()?;
+        let state = session.state();
+        if state.done || !state.ready || state.paused {
+            return Some("Resonara".into());
+        }
+        Some(format!("{} - {}", session.song.artist, session.song.title))
+    })
+}
 pub fn is_open() -> bool {
     SHELF.with_borrow(|s| s.visible)
 }
@@ -675,7 +685,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             p.secondary,
             false,
         );
-        ui.add_space(13.);
+        ui.add_space(32.);
         ui.horizontal_wrapped(|ui| {
             if let Some(first) = s.files.iter().find(|f| f.file.is_some()).cloned()
                 && theme::circle_button(

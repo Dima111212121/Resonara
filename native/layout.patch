@@ -277,6 +277,20 @@
          // Covers buttons, row double-clicks, keyboard/media shortcuts and IPC
          // before any optimistic state or queued request can change.
          let held = self.soloist_recovering()
+@@ -15739,11 +15751,11 @@
+ 
+     /// Keeps the current track in the window and taskbar title (#94).
+     fn sync_window_title(&mut self, ctx: &egui::Context) {
+-        let title = match self.now_playing().filter(|now| now.playing) {
++        let title = crate::resonara::window_title().unwrap_or_else(|| match self.now_playing().filter(|now| now.playing) {
+             Some(now) if now.subtitle.is_empty() => format!("{} - Spotifast", now.title),
+             Some(now) => format!("{} - {}", now.subtitle, now.title),
+             None => "Spotifast".to_string(),
+-        };
++        });
+         if title != self.window_title {
+             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+             self.window_title = title;
 @@ -16009,7 +16021,7 @@
  }
  
@@ -316,7 +330,7 @@
  fn page_tint(app: &mut App) -> Option<Color32> {
      let page = app.page().clone();
      let image = match &page {
-+        Page::Personal => return Some(app.palette.accent),
++        Page::Personal => return Some(blend(app.palette.window, app.palette.accent, 0.13)),
          Page::Playlist(id) => app
              .playlist_pages
              .get(id)
