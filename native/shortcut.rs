@@ -31,7 +31,7 @@ use windows::{
         },
         UI::Shell::{
             FOLDERID_Desktop, FOLDERID_Programs, IShellLinkW, KF_FLAG_DEFAULT,
-            SHGetKnownFolderPath, SLGP_RAWPATH, ShellLink,
+            SHGetKnownFolderPath, ShellLink,
         },
     },
     core::{GUID, HSTRING, Interface},
@@ -70,7 +70,7 @@ fn target_and_icon(path: &Path) -> LinkResult<(PathBuf, PathBuf)> {
         let mut icon = [0u16; 1024];
         let mut args = [0u16; 1024];
         let mut index = 0;
-        link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)?;
+        link.GetPath(&mut target, std::ptr::null_mut(), 0)?;
         link.GetArguments(&mut args)?;
         if args[0] != 0 {
             return Err("Shortcut has custom arguments".into());
@@ -78,6 +78,23 @@ fn target_and_icon(path: &Path) -> LinkResult<(PathBuf, PathBuf)> {
         link.GetIconLocation(&mut icon, &mut index)?;
         Ok((path_from(&target), path_from(&icon)))
     }
+}
+
+// Shell links can return a short DOS path, a long path, or a known folder alias.
+// Compare the files after expanding the alias and resolving both spellings.
+fn same_file(actual: &Path, expected: &Path) -> bool {
+    let raw = actual.as_os_str().to_string_lossy();
+    let mut expanded = PathBuf::from(raw.trim_matches('"'));
+    if let Some(path) = raw.trim_matches('"').strip_prefix('%')
+        && let Some((name, rest)) = path.split_once('%')
+        && let Some(folder) = std::env::var_os(name)
+    {
+        expanded = PathBuf::from(folder).join(rest.trim_start_matches(['/', char::from(92)]));
+    }
+    let (Ok(found), Ok(wanted)) = (expanded.canonicalize(), expected.canonicalize()) else {
+        return false;
+    };
+    found.as_os_str().eq_ignore_ascii_case(wanted.as_os_str())
 }
 
 fn write_link(path: &Path, exe: &Path, icon: &Path, create: bool) -> LinkResult<bool> {
@@ -109,8 +126,13 @@ fn write_link(path: &Path, exe: &Path, icon: &Path, create: bool) -> LinkResult<
         file.Save(&HSTRING::from(path), true)?;
     }
     let (target, location) = target_and_icon(path)?;
-    Ok(target.as_os_str().eq_ignore_ascii_case(exe.as_os_str())
-        && location.as_os_str().eq_ignore_ascii_case(icon.as_os_str()))
+    let valid = same_file(&target, exe) && same_file(&location, icon);
+    #[cfg(test)]
+    assert!(
+        valid,
+        "Shortcut target {target:?} expected {exe:?}, icon {location:?} expected {icon:?}"
+    );
+    Ok(valid)
 }
 
 fn create_link(exe: &Path, icons: &Path, test_dir: Option<&Path>) -> LinkResult<bool> {
@@ -180,7 +202,9 @@ mod tests {
         let desk = folder.join("Desktop");
         std::fs::create_dir_all(&desk).unwrap();
         let exe = folder.join("resonara.exe");
-        std::fs::write(&exe, b"test fixture").unwrap();
+        // Use a real PE file for the shell's target and icon handling.
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        std::fs::copy(system.join("System32").join("where.exe"), &exe).unwrap();
         assert!(create_link(&exe, &folder, Some(&folder)).unwrap());
         let start = folder.join("Resonara.lnk");
         let desktop = desk.join("Resonara.lnk");
