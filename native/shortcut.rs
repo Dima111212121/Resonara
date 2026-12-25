@@ -1,9 +1,8 @@
 //! Opt-in, per-user Start menu entry. Never edit pinned shortcuts or clear the system icon cache.
 use crate::theme::{self, Palette};
 use std::{
-    os::windows::{ffi::OsStrExt, process::CommandExt},
+    os::windows::ffi::OsStrExt,
     path::Path,
-    process::Command,
     sync::atomic::{AtomicU8, Ordering},
 };
 use windows_sys::Win32::UI::Shell::{SHCNE_UPDATEITEM, SHCNF_PATHW, SHChangeNotify};
@@ -23,61 +22,117 @@ pub fn notify_exe() {
     }
 }
 
-// All file paths are data. No interpolated shell arguments. Use a versioned
-// icon location so Explorer won't reuse its cached artwork from a previous EXE.
-const LINK: &str = r#"
-$ErrorActionPreference = 'Stop'
-$exe = $env:RESONARA_LINK_EXE
-$ico = $env:RESONARA_LINK_ICON
-$programs = [Environment]::GetFolderPath('Programs')
-$desktop = [Environment]::GetFolderPath('DesktopDirectory')
-if ($env:RESONARA_LINK_TEST) {
-  $programs = $env:RESONARA_LINK_TEST
-  $desktop = Join-Path $programs 'Desktop'
-}
-if (!$programs -or !(Test-Path -LiteralPath $exe -PathType Leaf) -or !(Test-Path -LiteralPath $ico -PathType Leaf)) { exit 1 }
-$ws = New-Object -ComObject WScript.Shell
-function Set-ResonaraEntry([string]$folder, [bool]$create) {
-  if (!$folder) { return }
-  $path = Join-Path $folder 'Resonara.lnk'
-  $exists = Test-Path -LiteralPath $path
-  if (!$exists -and !$create) { return }
-  $link = $ws.CreateShortcut($path)
-  if ($exists) {
-    if ($link.Arguments -or [IO.Path]::GetFileName($link.TargetPath) -ne 'resonara.exe') {
-      if ($create) { exit 2 }
-      return
+use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+use windows::{
+    Win32::{
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
+        },
+        UI::Shell::{
+            FOLDERID_Desktop, FOLDERID_Programs, IShellLinkW, KF_FLAG_DEFAULT,
+            SHGetKnownFolderPath, SLGP_RAWPATH, ShellLink,
+        },
+    },
+    core::{GUID, HSTRING, Interface},
+};
+type LinkResult<T> = Result<T, Box<dyn std::error::Error>>;
+struct ComThread;
+impl Drop for ComThread {
+    fn drop(&mut self) {
+        // SAFETY: created only after a successful CoInitializeEx on this thread.
+        unsafe { CoUninitialize() }
     }
-  }
-  $link.TargetPath = $exe
-  $link.WorkingDirectory = [IO.Path]::GetDirectoryName($exe)
-  $link.IconLocation = $ico + ',0'
-  $link.Description = 'Resonara'
-  $link.Save()
-  $check = $ws.CreateShortcut($path)
-  if ($check.TargetPath -ne $exe -or ($check.IconLocation -replace ',\s*0$','') -ne $ico) { exit 3 }
 }
-Set-ResonaraEntry $programs $true
-Set-ResonaraEntry $desktop $false
-"#;
 
-fn create_link(exe: &Path, icons: &Path, test_dir: Option<&Path>) -> std::io::Result<bool> {
-    let system = std::env::var_os("SystemRoot").ok_or(std::io::ErrorKind::NotFound)?;
-    let ps = Path::new(&system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+fn known_folder(id: &GUID) -> LinkResult<PathBuf> {
+    // SAFETY: the shell returns a terminated wide string allocated by COM.
+    unsafe {
+        let ptr = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)?;
+        let path = PathBuf::from(OsString::from_wide(ptr.as_wide()));
+        CoTaskMemFree(Some(ptr.0.cast()));
+        Ok(path)
+    }
+}
+
+fn path_from(buf: &[u16]) -> PathBuf {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    OsString::from_wide(&buf[..len]).into()
+}
+
+fn target_and_icon(path: &Path) -> LinkResult<(PathBuf, PathBuf)> {
+    // SAFETY: COM was initialized on this worker. Buffers remain valid during each call.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let file: IPersistFile = link.cast()?;
+        file.Load(&HSTRING::from(path), STGM_READ)?;
+        let mut target = [0u16; 1024];
+        let mut icon = [0u16; 1024];
+        let mut args = [0u16; 1024];
+        let mut index = 0;
+        link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)?;
+        link.GetArguments(&mut args)?;
+        if args[0] != 0 {
+            return Err("Shortcut has custom arguments".into());
+        }
+        link.GetIconLocation(&mut icon, &mut index)?;
+        Ok((path_from(&target), path_from(&icon)))
+    }
+}
+
+fn write_link(path: &Path, exe: &Path, icon: &Path, create: bool) -> LinkResult<bool> {
+    if path.try_exists()? {
+        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Ok(false);
+        }
+        let Ok((previous, _)) = target_and_icon(path) else {
+            return Ok(false);
+        };
+        if !previous
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("resonara.exe"))
+        {
+            return Ok(false);
+        }
+    } else if !create {
+        return Ok(true);
+    }
+    let parent = exe.parent().ok_or("Missing EXE directory")?;
+    // SAFETY: strings live through the calls. A new link never inherits arguments.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.SetPath(&HSTRING::from(exe))?;
+        link.SetWorkingDirectory(&HSTRING::from(parent))?;
+        link.SetDescription(windows::core::w!("Resonara"))?;
+        link.SetIconLocation(&HSTRING::from(icon), 0)?;
+        let file: IPersistFile = link.cast()?;
+        file.Save(&HSTRING::from(path), true)?;
+    }
+    let (target, location) = target_and_icon(path)?;
+    Ok(target.as_os_str().eq_ignore_ascii_case(exe.as_os_str())
+        && location.as_os_str().eq_ignore_ascii_case(icon.as_os_str()))
+}
+
+fn create_link(exe: &Path, icons: &Path, test_dir: Option<&Path>) -> LinkResult<bool> {
+    // SAFETY: this is a dedicated worker, without an existing COM apartment.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    }
+    let _com = ComThread;
+    let (start, desktop) = match test_dir {
+        Some(root) => (root.to_owned(), root.join("Desktop")),
+        None => (
+            known_folder(&FOLDERID_Programs)?,
+            known_folder(&FOLDERID_Desktop)?,
+        ),
+    };
     std::fs::create_dir_all(icons)?;
     let icon = icons.join(concat!("Resonara-", env!("CARGO_PKG_VERSION"), ".ico"));
     std::fs::write(&icon, include_bytes!("../packaging/windows/resonara.ico"))?;
-    let mut command = Command::new(ps);
-    command
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", LINK])
-        .env("RESONARA_LINK_EXE", exe)
-        .env("RESONARA_LINK_ICON", &icon)
-        .env_remove("RESONARA_LINK_TEST")
-        .creation_flags(0x08000000);
-    if let Some(dir) = test_dir {
-        command.env("RESONARA_LINK_TEST", dir);
+    if !write_link(&start.join("Resonara.lnk"), exe, &icon, true)? {
+        return Ok(false);
     }
-    Ok(command.status()?.success())
+    write_link(&desktop.join("Resonara.lnk"), exe, &icon, false)
 }
 
 pub fn button(ui: &mut egui::Ui, p: &Palette) {

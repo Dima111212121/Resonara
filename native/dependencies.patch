@@ -67,7 +67,7 @@
  ]
  
  [[package]]
-@@ -5581,6 +5593,110 @@
+@@ -5581,6 +5593,111 @@
  ]
  
  [[package]]
@@ -164,6 +164,7 @@
 + "unicode-bidi",
 + "ureq",
 + "urlencoding",
++ "windows 0.62.2",
 + "windows-native-keyring-store",
 + "windows-sys 0.60.2",
 + "winit",
