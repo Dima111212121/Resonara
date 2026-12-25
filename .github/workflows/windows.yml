@@ -11,7 +11,6 @@ env:
   CARGO_INCREMENTAL: "0"
 jobs:
   regression:
-    if: "github.event.head_commit.message != 'publish: v0.2.0-alpha.6'"
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,7 +31,7 @@ jobs:
         run: >-
           cargo +1.98.0 test --config ../scripts/ci.toml --locked --lib
           --no-default-features --features soloist-native-audio --
-          resonara single_instance::tests:: remote_track_intent a_stale_queue
+          resonara the_logo_in_the_app_is_the_app_icon single_instance::tests:: remote_track_intent a_stale_queue
           remote_volume a_pushed_volume shuffling_remote playback_reports
           shuffle_toggle changing_songs_by_hand a_remote_song_end playlist_edit
           playlist_refresh positioned_playlist a_stale_contains a_liked_row
@@ -40,7 +39,7 @@ jobs:
           skin::wmp::ribbon_tests:: skin::wmp::wide_tests::
           --test-threads=2
   test:
-    if: "github.event.head_commit.message != 'publish: v0.2.0-alpha.6' && !startsWith(github.event.head_commit.message, 'test: ')"
+    if: "!startsWith(github.event.head_commit.message, 'test: ')"
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -102,39 +101,5 @@ jobs:
           if [[ "$version" == *-* ]]; then extra+=(--prerelease); fi
           gh release create "v$version" --target "$GITHUB_SHA" --title "Resonara $version" \
             "${extra[@]}" --generate-notes \
-            --notes "Windows x64. Для первого запуска скачайте ZIP и распакуйте папку. Запустите resonara.exe. Отдельный EXE нужен для обновления из плеера. Клиент на базе Spotifast 0.18.0. После перехода из Alpha 5 потребуется вход в Spotify. Для локального звука выберите встроенный проигрыватель. Сборка без подписи Authenticode." \
+            --notes "Alpha 7 для Windows x64. Новая иконка, страница «Моя подборка», воспроизведение файлов без YouTube, поиск записей участников и умное перемешивание. Обновитесь из настроек или распакуйте ZIP и запустите resonara.exe. У старых записей нажмите «Выбрать файл». Сборка без подписи Authenticode." \
             "${zip[0]}" resonara-windows-x64.exe SHA256SUMS.txt
-
-  # The Alpha 6 Windows build finished before a change to this workflow.
-  # Its binaries are immutable. Publish only the exact files verified on main.
-  publish-alpha6:
-    if: >-
-      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      github.event.head_commit.message == 'publish: v0.2.0-alpha.6'
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-x64
-          path: dist
-          run-id: 51419700232
-          github-token: ${{ github.token }}
-      - name: Verify Windows build and publish from current main
-        working-directory: dist
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          cat > SHA256SUMS.txt <<'CHECKS'
-          4abe7dc60f36049615635007d0a717c96baa494385a4382f580cab1778b3c929  Resonara-Windows-x64-0.2.0-alpha.6.zip
-          4e97d01101804b3da9ec4a44bc0817e18390f8e99c9d4c0cf032b15a728b8949  resonara-windows-x64.exe
-          CHECKS
-          sha256sum -c SHA256SUMS.txt
-          unzip -p Resonara-Windows-x64-0.2.0-alpha.6.zip resonara.exe | cmp - resonara-windows-x64.exe
-          gh release create v0.2.0-alpha.6 --target "$GITHUB_SHA" --title "Resonara 0.2.0-alpha.6" --prerelease --generate-notes \
-            --notes "Windows x64. Распакуйте ZIP и запустите resonara.exe или обновите Alpha 5 из приложения. Подтвердите вход в Spotify и выберите встроенный проигрыватель. Для него нужен Premium. В разделе «Моя подборка» есть Libera Me From Hell с повтором через YouTube. Сборка без подписи Authenticode. Исходники сборки baa98ec51140056f7787636f56c87810d9b2ee13, проверка Windows https://github.com/Dima111212121/Resonara/actions/runs/51420395808." \
-            Resonara-Windows-x64-0.2.0-alpha.6.zip resonara-windows-x64.exe SHA256SUMS.txt
