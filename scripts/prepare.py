@@ -1,4 +1,5 @@
 """Build the writable Resonara tree. Never patch the checked-out engine itself."""
+import base64
 import hashlib
 from pathlib import Path
 import shutil
@@ -47,12 +48,16 @@ def prepare():
     for diff in sorted(NATIVE.glob("*.patch")):
         subprocess.run(["git", "apply", "--whitespace=nowarn", diff], cwd=OUT,
                        env={**os.environ, "GIT_CEILING_DIRECTORIES": str(ROOT)}, check=True)
+    for extension, directory in (("png", "assets"), ("ico", "packaging/windows")):
+        data = (NATIVE / f"mark.{extension}.b64").read_bytes().split()
+        (OUT / directory / f"resonara.{extension}").write_bytes(
+            base64.b64decode(b"".join(data), validate=True))
     for file in NATIVE.glob("*.rs"):
         shutil.copyfile(file, OUT / "src" / file.name)
     if (ROOT / "scripts/brand.py").exists():
         from brand import apply
         apply(OUT)
-    print(f"Resonara based on Spotifast {REV} prepared in {OUT}")
+    print(f"Resonara prepared in {OUT}")
 
 
 if __name__ == "__main__":

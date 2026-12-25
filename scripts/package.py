@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import struct
 import sys
 import tomllib
 from zipfile import ZipFile, ZIP_DEFLATED
@@ -24,6 +25,13 @@ dist.mkdir(exist_ok=True)
 bundle = dist / f'Resonara-Windows-x64-{version}.zip'
 update = dist / 'resonara-windows-x64.exe'
 shutil.copyfile(build / 'resonara.exe', update)
+# Fail a release if Windows would fall back to its default process icon.
+ico = Path("packaging/windows/resonara.ico").read_bytes()
+exe = update.read_bytes()
+for i in range(struct.unpack_from("<H", ico, 4)[0]):
+    size, offset = struct.unpack_from("<II", ico, 6 + i*16 + 8)
+    if size < 16 or ico[offset:offset+size] not in exe:
+        raise RuntimeError(f"Missing Windows icon resource #{i}")
 notices = ["Dependency sources and license notices."]
 for package in metadata['packages']:
     if package['source'] is None:
@@ -44,8 +52,10 @@ for package in metadata['packages']:
 with ZipFile(bundle, 'w', compression=ZIP_DEFLATED, compresslevel=9) as archive:
     for name in ['resonara.exe']:
         archive.write(build / name, name)
-    for name in ['LICENSE', 'README.md', 'native/LICENSE-Spotifast']:
+    for name in ['LICENSE', 'README.md', 'native/LICENSE-engine']:
         archive.write(ROOT / name, name)
+    for file in [*Path("assets/fonts").glob("*LICENSE*"), Path("assets/icons/LICENSE.txt")]:
+        archive.write(file, "docs/" + file.as_posix())
     archive.writestr('docs/Crates.txt', '\n'.join(notices))
 with ZipFile(bundle) as archive:
     assert archive.testzip() is None
