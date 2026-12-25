@@ -1,7 +1,7 @@
 [package]
 name = "resonara"
 default-run = "resonara"
-version = "0.2.0-alpha.6"
+version = "0.2.0-alpha.7"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -11,12 +11,12 @@ keywords = ["spotify", "music", "egui", "librespot", "player"]
 categories = ["multimedia::audio"]
 
 [lib]
-name = "spotifast"
+name = "resonara_core"
 path = "src/lib.rs"
 
 [[bin]]
 name = "resonara"
-path = "src/spotifast.rs"
+path = "src/resonara_main.rs"
 
 [dependencies]
 semver = "1.0"
@@ -39,14 +39,14 @@ keyring-core = "1"
 # The clipboard is a feature of its own since 0.37.
 eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "glow", "default_fonts", "links", "wayland", "x11", "persistence"] }
 # egui 0.38 bundles its monochrome emoji faces only behind
-# `monochrome_emoji_fonts`. They stay behind Spotifast's own Noto Emoji
+# `monochrome_emoji_fonts`. They stay behind Resonara's own Noto Emoji
 # (src/theme.rs) for the symbols it lacks, and fastframe-emoji paints the
 # colour picture over their glyphs. eframe's `system_fonts` and epaint's
 # `color_fonts` stay off, so egui never draws a colour emoji of its own under
 # fastframe-emoji's.
 egui = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
 egui_extras = { version = "0.38.0", features = ["image", "svg"] }
-# The shared foundation of Spotifast, ZapFast, RekordFlash and TonePush
+# Native UI and desktop integrations
 # (crmne/fastframe). Every crate comes from the same release; move them
 # together. Dock icons and badges share the same foundation as the tray.
 fastframe-text = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
@@ -58,7 +58,7 @@ fastframe-theme = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" 
 # plugin.
 fastframe-emoji = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
 # Experiment: the generic controls (buttons, menus, toggles, settings rows,
-# dialogs) come from fastframe-ui, drawn in Spotifast's own look
+# dialogs) come from fastframe-ui, drawn in Resonara's own look
 # (src/look.rs).
 fastframe-ui = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
 # Catalogs compiled from PO files at build time (see build.rs) and the
@@ -104,7 +104,7 @@ fastframe-autostart = { git = "https://github.com/crmne/fastframe", tag = "v0.19
 # launch and the command line hand their requests to.
 fastframe-instance = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
 # The config, state and cache folders: the per-user ones, or for a copy from
-# the portable Windows zip, spotifast-data next to the executable (#703).
+# the portable Windows zip, resonara-data next to the executable (#703).
 fastframe-dirs = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
 # The Downloads folder an update notice names (fastframe-dirs already builds
 # it). Tests also pin that installed copies keep the folders they had before
@@ -178,7 +178,7 @@ symphonia = { version = "0.5", default-features = false, features = ["mp3", "fla
 # rodio backend unwraps the device open on the player thread, and a release
 # build aborts on panic, so it is left out. rodio supplies the mixer and the
 # queue only; fastframe-audio below owns the device stream.
-rodio = { version = "0.21", default-features = false }
+rodio = { version = "0.21", default-features = false, features = ["mp3","flac","wav","vorbis","symphonia-isomp4","symphonia-aac"] }
 # `socks` is SOCKS5 proxy support for the Web API, artwork, lyrics, and
 # update checks. HTTP proxies work without it. `system-proxy` reads the OS
 # proxy on macOS and Windows when the mode is System; Linux uses environment
@@ -260,11 +260,10 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSDate", "NSObjCRuntime", "NSRunLoop", "NSString", "NSThread", "NSDictionary", "NSAttributedString", "NSData"] }
 
 [target.'cfg(windows)'.dependencies]
-wry = { version = "0.53", default-features = false }
 windows-native-keyring-store = { version = "1.1", default-features = false }
 # Message loops, the taskbar thumbnail buttons and window styles, and DPAPI
 # for the sealed copies of the grants (src/credentials.rs). The job object
-# ends the Soloist child with Spotifast however it exits (src/soloist/owned.rs).
+# ends the Soloist child with Resonara however it exits (src/soloist/owned.rs).
 windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -370,7 +369,7 @@ epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "b6bb69b89
 # crmne/winit apps-0.30, shared with the same apps: winit 0.30.13 plus Wayland
 # `Occluded` for the xdg-shell suspended state with commits on the app's behalf
 # while it isn't presenting (rust-windowing/winit#4709, #4710), macOS Quit
-# through close requests behind a feature Spotifast leaves off (winit#4692),
+# through close requests behind a feature Resonara leaves off (winit#4692),
 # a macOS window ordered out and flushed before it closes, so a Touch Bar
 # cannot leave a ghost window behind (winit#4728), preserving the menu-bar
 # window when the event loop exits (winit#4754), starting the event loop after
@@ -386,7 +385,7 @@ epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "b6bb69b89
 # Windows windows kept at their minimum size when the system moves them off
 # a removed monitor (winit#4868, #704), and take_quit_request with
 # reply_to_quit_request, which egui apps-0.38 builds against. Both sit behind
-# the macos-quit-as-close feature Spotifast leaves off, so .cargo/config.toml
+# the macos-quit-as-close feature Resonara leaves off, so .cargo/config.toml
 # sets no FASTFRAME_WINIT_QUIT_REPLY: fastframe-shell would call
 # reply_to_quit_request, which needs it. eframe from the fork above calls the
 # Occluded API and shares that device. Move both forks together with the
@@ -394,14 +393,14 @@ epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "b6bb69b89
 winit = { git = "https://github.com/crmne/winit", rev = "87de1de06e4561e7a77a1f05ab337fbaac4adbb9" }
 # crmne/cpal: cpal 0.18.2 with stream names and roles for PipeWire and
 # PulseAudio (RustAudio/cpal#1409), which fastframe-audio 0.14 uses to name
-# Spotifast in volume mixers. rodio 0.21 gets cpal from crates.io; patching
+# Resonara in volume mixers. rodio 0.21 gets cpal from crates.io; patching
 # it to the same fork builds one cpal. Drop this when a cpal release has it.
 cpal = { git = "https://github.com/crmne/cpal", rev = "fcd8b6ebee9d822426fa8d6839cdd89af6e0d491" }
 # projectm-sys 1.2.2 hardcodes the Visual Studio 17 2022 CMake generator,
 # which GitHub's windows-latest images no longer carry; the fork lets an
 # explicit CMAKE_GENERATOR win, and asks vcpkg for the target's architecture
 # so libprojectM links for Windows on ARM. Its libprojectM comes from
-# crmne/projectm's spotifast branch, which adds a length check on HLSL
+# Pinned projectM branch, which adds a length check on HLSL
 # identifiers. Drop each when upstream releases it.
 projectm-sys = { git = "https://github.com/crmne/projectm-rs", rev = "93852ff7299e5a63ed1315437593fc70915c0863" }
 # hyper-proxy2's unreleased rustls 0.23 update plus our upstream provider
