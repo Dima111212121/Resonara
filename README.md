@@ -46,7 +46,7 @@ cargo +1.98.0 build --locked --release --no-default-features --features soloist-
 cargo +1.98.0 test --locked --lib --no-default-features --features soloist-native-audio -- resonara
 ```
 
-Скрипт подготовки заново создаёт каталог `.work`. Храните изменения в `native/` и `scripts/`. Состав сборки закреплён в Git. Для исходного ZIP скрипт проверяет архив зависимостей по SHA-256.
+Скрипт подготовки заново создаёт каталог `.work`. Храните изменения в `native/` и `scripts/`. Код плеера и подмодуль движка находятся в каталоге `native/`. В `classic/` хранится архивная версия Alpha 5. Для исходного ZIP скрипт проверяет архив зависимостей по SHA-256.
 
 ## Лицензии
 

@@ -279,7 +279,7 @@ impl Engine {
     }
 }
 // Soloist reports an anchor, not necessarily the position at the time of our poll.
-// Same clock model as Spotifast, with a stationary fallback on pause.
+// Keep the fallback clock stationary on pause.
 fn progress(v: &Value, now: u64) -> u64 {
     let anchor = &v["position"];
     let start = anchor["position_ms"].as_u64().unwrap_or(0);
@@ -296,7 +296,7 @@ fn read_state(v: &Value) -> Option<Now> {
     if v["is_active"] != true || v["status"] == "idle" || !spotify::valid_uri(&uri) {
         return None;
     }
-    // Spotifast protocol.rs: Soloist embeds the album and creator entities.
+    // Soloist embeds the album and creator entities.
     let covers = if d["visual_identity"]["cover"]
         .as_array()
         .is_some_and(|v| !v.is_empty())
@@ -386,7 +386,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_spotifast_metadata_and_clock() {
+    fn nested_soloist_metadata_and_clock() {
         let mut v = json!({"is_active":true,"status":"playing","item":{"uri":"spotify:track:abcdefghijklmnopqrstuv","decorations":{"identity":{"name":"Numb"},"playback":{"duration_ms":184000},"creators":[{"entity":{"decorations":{"identity":{"name":"Linkin Park"}}}}],"parent":{"entity":{"decorations":{"visual_identity":{"cover":[{"size":"default","url":"https://i.scdn.co/image/abc"}]}}}}}},"position":{"position_ms":2200,"timestamp_ms":10000,"speed":1.0}});
         let n = read_state(&v).unwrap();
         assert_eq!(n.hit.by, "Linkin Park");

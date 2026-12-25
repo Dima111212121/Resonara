@@ -630,7 +630,7 @@ trait Api {
                         || (d["type"]
                             .as_str()
                             .is_none_or(|s| s.eq_ignore_ascii_case("unknown"))
-                            && name.eq_ignore_ascii_case("Spotifast")),
+                            && name.eq_ignore_ascii_case("Resonara")),
                     name,
                 })
             })
@@ -720,7 +720,7 @@ pub(super) fn matches_request(h: &Hit, n: &Now, v: &Value) -> bool {
             v["context"]["uri"] == h.uri
         }
 }
-// Adapted from Spotifast's PlayRequest body. Use the original item index,
+// Use the original item index,
 // including positions skipped while parsing unavailable playlist entries.
 pub fn context_body(l: &crate::sequence::Sequence) -> Option<Value> {
     if l.shuffle
@@ -884,11 +884,11 @@ mod tests {
         json!({"devices":[
             {"id":"private","type":"Computer","is_active":true,"is_restricted":true},
             {"id":"phone","type":"Smartphone","name":"Handheld","is_active":!active},
-            {"id":id,"type":"Computer","name":"Spotifast","is_active":active}
+            {"id":id,"type":"Computer","name":"Resonara","is_active":active}
         ]})
     }
     fn current(id: &str) -> Value {
-        json!({"device":{"id":id,"name":"Spotifast","volume_percent":0,"is_active":true},
+        json!({"device":{"id":id,"name":"Resonara","volume_percent":0,"is_active":true},
         "is_playing":true,"item":{"id":"abcdefghijklmnopqrstuv","name":"In the End"}})
     }
     #[test]
@@ -909,7 +909,7 @@ mod tests {
             ]
             .map(Ok),
         );
-        let result = play(&mut mock, &song(), "stale", "Spotifast").unwrap();
+        let result = play(&mut mock, &song(), "stale", "Resonara").unwrap();
         assert!(
             matches!(result,Output::State(Some(n)) if n.running && n.volume==Some(0)&&n.id=="pc")
         );
@@ -948,7 +948,7 @@ mod tests {
         assert!(!list.iter().any(|d| d.id == "private"));
         assert!(choose(&list[..1], "", "").is_err());
         list.push(list[1].clone());
-        assert!(choose(&list, "missing", "Spotifast").is_err());
+        assert!(choose(&list, "missing", "Resonara").is_err());
         mock.replies
             .extend([Ok(devices("pc", true)), Ok(Value::Null)]);
         mock.replies.extend((0..5).map(|_| Ok(Value::Null)));
@@ -962,7 +962,7 @@ mod tests {
             .extend([Ok(devices("pc", false)), Ok(Value::Null)]);
         mock.replies
             .extend((0..4).map(|_| Ok(devices("pc", false))));
-        assert!(play(&mut mock, &song(), "pc", "Spotifast").is_err());
+        assert!(play(&mut mock, &song(), "pc", "Resonara").is_err());
         assert!(!mock.log.iter().any(|x| x.1.path().ends_with("/play")));
     }
     #[test]

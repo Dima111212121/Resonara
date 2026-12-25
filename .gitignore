@@ -16,3 +16,7 @@
 /.work/
 /classic/target/
 **/__pycache__/
+
+# Build tools and optionally cached engine source
+/.cache/
+/.venv/

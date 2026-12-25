@@ -10,7 +10,7 @@ import urllib.request
 import os
 
 ROOT = Path(__file__).resolve().parents[1]
-ENGINE = ROOT / "engine"
+ENGINE = ROOT / "native" / "engine"
 NATIVE = ROOT / "native"
 OUT = ROOT / ".work"
 REV = "86b261220cee014a7f0c9f3dbdaa54145153e1e8"
@@ -29,12 +29,19 @@ def obtain(tmp):
     if cache:
         archive = Path(cache)
     else:
-        urllib.request.urlretrieve(f"https://codeload.github.com/crmne/spotifast/tar.gz/{REV}", archive)
+        source = subprocess.check_output(
+            ["git", "config", "-f", str(ROOT / ".gitmodules"), "--get", "submodule.engine.url"],
+            text=True).strip()
+        if not source.startswith("https://github.com/"):
+            raise RuntimeError("Expected a GitHub source URL")
+        repo = source.removeprefix("https://github.com/").removesuffix(".git")
+        urllib.request.urlretrieve(f"https://codeload.github.com/{repo}/tar.gz/{REV}", archive)
     if hashlib.sha256(archive.read_bytes()).hexdigest() != SHA256:
         raise RuntimeError("Wrong source archive")
     with tarfile.open(archive) as src:
         src.extractall(tmp, filter="data")
-    return Path(tmp) / f"spotifast-{REV}"
+    [folder] = Path(tmp).glob(f"*-{REV}")
+    return folder
 
 
 def prepare():
@@ -43,6 +50,8 @@ def prepare():
         if OUT.exists():
             shutil.rmtree(OUT)
         shutil.copytree(src, OUT, ignore=shutil.ignore_patterns(".git", ".github", "target"))
+    from brand import apply
+    apply(OUT)
     shutil.copyfile(NATIVE / "Cargo.toml", OUT / "Cargo.toml")
     # Run git apply outside the parent repository's index.
     for diff in sorted(NATIVE.glob("*.patch")):
@@ -54,9 +63,6 @@ def prepare():
             base64.b64decode(b"".join(data), validate=True))
     for file in NATIVE.glob("*.rs"):
         shutil.copyfile(file, OUT / "src" / file.name)
-    if (ROOT / "scripts/brand.py").exists():
-        from brand import apply
-        apply(OUT)
     print(f"Resonara prepared in {OUT}")
 
 

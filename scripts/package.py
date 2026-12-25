@@ -52,7 +52,7 @@ for package in metadata['packages']:
 with ZipFile(bundle, 'w', compression=ZIP_DEFLATED, compresslevel=9) as archive:
     for name in ['resonara.exe']:
         archive.write(build / name, name)
-    for name in ['LICENSE', 'README.md', 'native/LICENSE-engine']:
+    for name in ['LICENSE', 'README.md', 'native/LICENSE-engine', 'classic/docs/ThirdParty.txt']:
         archive.write(ROOT / name, name)
     for file in [*Path("assets/fonts").glob("*LICENSE*"), Path("assets/icons/LICENSE.txt")]:
         archive.write(file, "docs/" + file.as_posix())

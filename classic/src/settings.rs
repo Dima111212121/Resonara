@@ -6,7 +6,7 @@ use super::{
 use egui::{vec2, Align2, FontId, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use zeroize::Zeroize;
 
-// Adapted from Spotifast's device picker and DeviceHistory. No keys or IPs are stored.
+// Device history stores neither keys nor IP addresses. See docs/ThirdParty.txt.
 fn category(kind: &str) -> &'static str {
     match kind.to_ascii_lowercase().as_str() {
         "computer" => "Компьютер",

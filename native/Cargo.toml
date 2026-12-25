@@ -1,7 +1,7 @@
 [package]
 name = "resonara"
 default-run = "resonara"
-version = "0.2.0-alpha.7"
+version = "0.2.0-alpha.7.1"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -406,7 +406,7 @@ projectm-sys = { git = "https://github.com/crmne/projectm-rs", rev = "93852ff729
 # hyper-proxy2's unreleased rustls 0.23 update plus our upstream provider
 # compatibility fix. Drop this fork when a release includes both changes.
 hyper-proxy2 = { git = "https://github.com/crmne/hyper-proxy2", rev = "efca4811371ddae81c06be168de54194938d70b1" }
-# crmne/librespot spotifast-dev: librespot's dev branch, which already has
+# Pinned librespot development revision, which already has
 # the queue controls and the Windows on ARM login, plus the patches it has
 # not merged yet. Each is open as a librespot-org/librespot pull request:
 # normalisation-factor reporting for the visualisers (#1798), a stop and a
